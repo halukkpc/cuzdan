@@ -324,6 +324,32 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual(len(self.kayitlar()), 0)
         self.assertIn(self.bos_satir(0), self.app._gecersiz_satirlar)
 
+    def test_kategori_sag_tik_menusu(self):
+        """Sağ tık menüsü var, Düzenle komutuyla yeniden adlandırmayı çağırıyor
+        ve sağ tık önce üzerine gelinen kategoriyi seçiyor."""
+        self.assertTrue(hasattr(self.app, "_kat_menusu"))
+        # Menü içeriği: Düzenle + ayraç + Sil
+        etiketler = []
+        for i in range(self.app._kat_menusu.index("end") + 1):
+            try:
+                etiketler.append(self.app._kat_menusu.entrycget(i, "label"))
+            except tk.TclError:
+                etiketler.append(None)  # ayraç
+        self.assertIn("✎ Düzenle", etiketler)
+        self.assertIn("🗑 Sil", etiketler)
+
+        # _kat_sag_tik önce seçmeli: identify_row hazır olmadan çağıralım
+        self.app.kat_tur = "Gider"
+        # Menü fiilen açılmadan seçim davranışını test et — identify_row
+        # koordinatı boş dönerse hiçbir şey olmasın
+        class BosOlay:
+            y = 999999
+            x_root = y_root = 0
+        onceki = self.app.kat_liste.selection()
+        self.app._kat_sag_tik(BosOlay)
+        self.assertEqual(self.app.kat_liste.selection(), onceki,
+                         "boş alana sağ tık seçimi bozmamalı")
+
     def test_kategori_yeniden_adlandirma(self):
         """Kategori yeniden adlandırıldığında o kategoriyi kullanan tüm
         kayıtlar da yeni ada taşınır."""

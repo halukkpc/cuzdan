@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.2.0"
+SURUM = "1.2.1"
 
 import os
 import sys
@@ -604,9 +604,18 @@ class Cuzdan(tk.Tk):
         # Izgaradaki gibi şeritli satırlar — uzun kategori listesinde satır takibi kolaylaşsın
         self.kat_liste.tag_configure("tek", background=SURFACE, foreground=FG)
         self.kat_liste.tag_configure("cift", background=ZEBRA, foreground=FG)
-        # Çift tıklama: yeniden adlandırma (keşfedilebilirlik için düğme de var)
+        # Windows kuralına göre çift tıklama = varsayılan eylem (Düzenle),
+        # sağ tık ise Düzenle/Sil menüsünü açar. Sağ tıklanan öğe menü
+        # gösterilmeden önce seçilir ki komut hep doğru kategoride çalışsın.
         self.kat_liste.bind("<Double-Button-1>", lambda e: self._kat_duzenle())
         self.kat_liste.bind("<Return>", lambda e: self._kat_duzenle())
+        self.kat_liste.bind("<Button-3>", self._kat_sag_tik)
+        self._kat_menusu = tk.Menu(self, tearoff=0, bg=SURFACE, fg=FG,
+                                   activebackground=BLUE, activeforeground=BTN_FG,
+                                   font=FONT)
+        self._kat_menusu.add_command(label="✎ Düzenle", command=self._kat_duzenle)
+        self._kat_menusu.add_separator()
+        self._kat_menusu.add_command(label="🗑 Sil", command=self._kat_sil)
         kat_sb = ttk.Scrollbar(liste_panel.ic, orient="vertical", command=self.kat_liste.yview)
         self.kat_liste.configure(yscrollcommand=kat_sb.set)
         self.kat_liste.pack(side="left", fill="both", expand=True)
@@ -619,10 +628,10 @@ class Cuzdan(tk.Tk):
         self.e_kat.bind("<Return>", lambda e: self._kat_ekle())
         YuvarlakButon(ekle_f, text="＋", command=self._kat_ekle, bg=GREEN, fg=BTN_FG,
                      font=FONT_B, padx=10, pady=4).pack(side="left", padx=(4, 0))
-        self._btn(sol, "✎ Seçili Kategoriyi Yeniden Adlandır", self._kat_duzenle,
-                  SURFACE, FG).pack(fill="x", padx=16, pady=(8, 0))
-        self._btn(sol, "🗑 Seçili Kategoriyi Sil", self._kat_sil, SURFACE, FG
-                  ).pack(fill="x", padx=16, pady=(4, 10))
+        # İpucu: kategori düzenleme/silme sağ tık menüsünden (Windows kuralı).
+        # Ayrı düğme kalabalık yaratıyordu; sağ tık zaten kayıt ızgarasında da var.
+        tk.Label(sol, text="Düzenlemek için sağ tıklayın", bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 8, "italic")).pack(pady=(6, 10))
 
         self._kat_tur_sec("Gider")
 
@@ -900,6 +909,19 @@ class Cuzdan(tk.Tk):
         self.db.commit()
         self.e_kat.delete(0, "end")
         self._kat_listesini_yenile()
+
+    def _kat_sag_tik(self, event):
+        """Sağ tıklanan kategoriyi önce seç, sonra menüyü aç — böylece komut
+        her zaman tıklanan öğe üzerinde çalışır (boş alana tıklanmışsa açma)."""
+        oge = self.kat_liste.identify_row(event.y)
+        if not oge:
+            return
+        self.kat_liste.selection_set(oge)
+        self.kat_liste.focus(oge)
+        try:
+            self._kat_menusu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._kat_menusu.grab_release()
 
     def _kat_duzenle(self):
         """Seçili kategoriyi yeniden adlandırır ve o kategoriyi kullanan tüm

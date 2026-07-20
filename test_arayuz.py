@@ -216,6 +216,54 @@ class ArayuzTest(unittest.TestCase):
         self.assertTrue(self.app._veri_satir_sirasi)
         self.assertEqual(len(self.kayitlar()), 1)
 
+    def test_kategori_buyuk_kucuk_harf_carpismasi(self):
+        """SQLite UNIQUE case-sensitive: 'Market' varken 'market' eskiden
+        listeye ikinci kez ekleniyordu."""
+        mevcut = self.app._kategorileri_getir("Gider")
+        onceki = len(mevcut)
+        self.assertIn("Market", mevcut)
+
+        self.app.kat_tur = "Gider"
+        self.app.e_kat.insert(0, "market")
+        self.app._kat_ekle()
+
+        self.assertEqual(len(self.app._kategorileri_getir("Gider")), onceki,
+                         "aynı ad küçük harfle yeniden eklenmemeli")
+        self.assertTrue(any(t == "info" and "zaten" in m.lower()
+                            for t, _, m in self.diyaloglar))
+
+    def test_kategori_turkce_karakter_carpismasi(self):
+        """'Ulaşım' varken 'ULAŞIM' da aynı sayılmalı (Türkçe küçük harf)."""
+        onceki = len(self.app._kategorileri_getir("Gider"))
+        self.app.kat_tur = "Gider"
+        self.app.e_kat.insert(0, "ULAŞIM")
+        self.app._kat_ekle()
+        self.assertEqual(len(self.app._kategorileri_getir("Gider")), onceki)
+
+    def test_arama_debounce(self):
+        """Arama kutusuna hızlı basınca listele() hemen çalışmamalı;
+        yalnızca son 250 ms'den sonra bir kez çağrılmalı."""
+        self.satir_gir(self.bos_satir(), self.tarih, "Gider", "Market", "abc", "10")
+        sayac = [0]
+        eski_listele = self.app.listele
+        self.app.listele = lambda: (sayac.__setitem__(0, sayac[0] + 1),
+                                    eski_listele())[1]
+        for harf in "abcd":
+            self.app.f_ara.insert("end", harf)
+            self.app._arama_bekleyip_listele()
+        self.assertEqual(sayac[0], 0, "debounce aktifken hemen çalışmamalı")
+        # Debounce beklemesini bitir
+        self.app.update()
+        self.app.after(300, lambda: None)
+        deadline = 0
+        while deadline < 20 and sayac[0] == 0:
+            self.app.update()
+            self.app.after(50, lambda: None)
+            self.app.update_idletasks()
+            import time; time.sleep(0.05)
+            deadline += 1
+        self.assertEqual(sayac[0], 1, "debounce sonrası tam bir çağrı olmalı")
+
     def test_diger_sekmeler_cizilir(self):
         self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")
         self.app.yil_ozet_ciz()     # hata fırlatmamalı

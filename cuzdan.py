@@ -431,7 +431,9 @@ class Cuzdan(tk.Tk):
 
     def _yedek_al(self):
         """Program açılışında veritabanının tarih damgalı yedeğini alır,
-        son 10 yedeği saklar. Başarısız olsa bile program çalışmaya devam eder."""
+        son 10 yedeği saklar. Hata varsa uygulama açılışını engellemez ama
+        gerekçesini yedekler klasöründeki hata.log'a yazar — böylece disk
+        dolu / izin yok gibi sessiz aksaklıklar tespit edilebilir."""
         try:
             damga = datetime.now().strftime("%Y%m%d_%H%M%S")
             hedef = os.path.join(yedek_klasoru(), f"cuzdan_{damga}.db")
@@ -442,8 +444,14 @@ class Cuzdan(tk.Tk):
             yedekler = sorted(glob.glob(os.path.join(yedek_klasoru(), "cuzdan_*.db")))
             for eski in yedekler[:-10]:
                 os.remove(eski)
-        except Exception:
-            pass
+        except Exception as hata:
+            try:
+                with open(os.path.join(yedek_klasoru(), "hata.log"),
+                          "a", encoding="utf-8") as f:
+                    f.write(f"{datetime.now().isoformat()} yedek alınamadı: "
+                            f"{type(hata).__name__}: {hata}\n")
+            except Exception:
+                pass  # log da yazılamadıysa yapacak bir şey yok
 
     def _kategorileri_getir(self, tur):
         return [r[0] for r in self.db.execute(
@@ -686,7 +694,11 @@ class Cuzdan(tk.Tk):
 
         for w in (self.f_tur, self.f_kategori):
             w.bind("<<ComboboxSelected>>", lambda e: self.listele())
-        self.f_ara.bind("<KeyRelease>", lambda e: self.listele())
+        # Aramada 250 ms bekleyip listele: kullanıcı yazarken her tuşta 4000
+        # satırın tamamını yeniden çizmek 30+ saniye takılmaya yol açıyordu.
+        # Debounce arama gecikmesini kullanıcı için görünmez tutar.
+        self._arama_isi = None
+        self.f_ara.bind("<KeyRelease>", self._arama_bekleyip_listele)
 
         self._btn(filtre, "🗑 Sil", self.sil, RED).pack(side="right", padx=(6, 0))
         self._btn(filtre, "📊 Excel'e Aktar", self.excel_aktar,
@@ -855,7 +867,17 @@ class Cuzdan(tk.Tk):
         ad = self._turkce_duzelt(self.e_kat.get().strip())
         if not ad:
             return
-        self.db.execute("INSERT OR IGNORE INTO kategoriler (tur, ad) VALUES (?, ?)",
+        # UNIQUE(tur, ad) SQLite'ta case-sensitive: "Market" varken "market"
+        # eklemek eskiden aynı listede iki farklı kayıt üretiyordu. Türkçe
+        # küçük harf karşılaştırmasıyla önceden yakalıyoruz.
+        aday = tr_kucuk(ad)
+        for mevcut in self._kategorileri_getir(self.kat_tur):
+            if tr_kucuk(mevcut) == aday:
+                messagebox.showinfo(
+                    "Zaten var",
+                    f"'{mevcut}' kategorisi bu türde zaten kayıtlı.")
+                return
+        self.db.execute("INSERT INTO kategoriler (tur, ad) VALUES (?, ?)",
                         (self.kat_tur, ad))
         self.db.commit()
         self.e_kat.delete(0, "end")
@@ -1797,6 +1819,17 @@ class Cuzdan(tk.Tk):
             self._geri_al_kaydet(("sil", dbid, eski, None))
         self.yenile()
 
+    def _arama_bekleyip_listele(self, event=None):
+        """Arama kutusundaki hızlı ardışık tuş basımlarını tek bir listele()
+        çağrısında birleştirir."""
+        if self._arama_isi is not None:
+            self.after_cancel(self._arama_isi)
+        self._arama_isi = self.after(250, self._arama_simdi_listele)
+
+    def _arama_simdi_listele(self):
+        self._arama_isi = None
+        self.listele()
+
     # ------------------------------------------------------------ Listeleme
     def _filtreli_sorgu(self):
         """Izgarayı, özet kartlarını ve Excel aktarımını besleyen tek sorgu.
@@ -2128,7 +2161,9 @@ class Cuzdan(tk.Tk):
                        tur, kat, acik, tutar if tur == "Gelir" else -tutar])
 
         ws.append([])
-        for ad, deger in (("Toplam Gelir", gelir), ("Toplam Gider", -gider),
+        # Toplamlar POZİTİF yazılır (Excel'de "Toplam Gider -5.000" görmek
+        # kafa karıştırıcıydı; işaret sütun başlığında zaten belli)
+        for ad, deger in (("Toplam Gelir", gelir), ("Toplam Gider", gider),
                           ("Bakiye", gelir - gider)):
             ws.append(["", "", "", ad, deger])
             ws[ws.max_row][3].font = XFont(bold=True)

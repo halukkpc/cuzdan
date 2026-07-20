@@ -271,7 +271,10 @@ class Cuzdan(tk.Tk):
         super().__init__()
         self.title(f"Cüzdan {SURUM} — Gelir Gider Takibi")
         self.geometry("1265x700")  # varsayılan genişlik %10 artırıldı (1150 -> 1265)
-        self.minsize(980, 600)
+        # Alt sınır ay çubuğuna göre: 270 (sol panel) + 32 (boşluk) + ~868
+        # (12 ay + "Tüm Yıl"). Daha dar pencerede son ay düğmeleri kırpılıp
+        # tıklanamaz hale geliyordu.
+        self.minsize(1190, 600)
         try:
             self.iconbitmap(kaynak("cuzdan.ico"))
         except Exception:

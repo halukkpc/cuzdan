@@ -588,6 +588,52 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual((pop._yil, pop._ay), (2026, 3))
         pop.destroy()
 
+    def test_takvim_tekli_yeni_acilinca_eski_kapanir(self):
+        """Kullanıcı birden çok kez 📅'e tıklarsa ya da başlangıçtan bitiş
+        kutusuna geçerse yalnızca son popup açık kalır — pencere yığılmasın."""
+        from cuzdan import TakvimPopup
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_aralik_sec("ozel")
+        p1 = TakvimPopup(self.app._sorgu_bas)
+        self.app.update_idletasks()
+        p2 = TakvimPopup(self.app._sorgu_bit)
+        self.app.update_idletasks()
+        self.assertFalse(p1.winfo_exists(), "yeni popup önceki popup'ı kapatmalı")
+        self.assertTrue(p2.winfo_exists())
+        p2.destroy()
+        self.assertIsNone(TakvimPopup._aktif)
+
+    def test_takvim_ustuste_tiklamayla_cogalmaz(self):
+        """Aynı 📅'e üst üste tıklamak yeni pencereler açmasın."""
+        from cuzdan import TakvimPopup
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_aralik_sec("ozel")
+        popuplar = []
+        for _ in range(10):
+            popuplar.append(TakvimPopup(self.app._sorgu_bas))
+            self.app.update_idletasks()
+        # Yalnızca en sonuncusu ayakta olmalı
+        yasayan = [p for p in popuplar if p.winfo_exists()]
+        self.assertEqual(len(yasayan), 1)
+        self.assertIs(yasayan[0], popuplar[-1])
+        yasayan[0].destroy()
+
+    def test_ozel_tarih_satiri_kosullu_gorunur(self):
+        """Özel tarih kutuları YALNIZCA 'Özel' seçildiğinde ekranda görünsün —
+        diğer aralık düğmelerinde arayüz sade kalır."""
+        # withdraw() edilmiş pencerede winfo_ismapped 0 döner; widget'ın
+        # pack/grid yönetimi altında olup olmadığını winfo_manager söyler.
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_aralik_sec("son_12")
+        self.assertEqual(self.app._sorgu_ozel_f.winfo_manager(), "",
+                         "son_12 seçiliyken tarih kutuları pack edilmemeli")
+        self.app._sorgu_aralik_sec("ozel")
+        self.assertEqual(self.app._sorgu_ozel_f.winfo_manager(), "pack",
+                         "Özel seçilince pack edilmeli")
+        self.app._sorgu_aralik_sec("bu_yil")
+        self.assertEqual(self.app._sorgu_ozel_f.winfo_manager(), "",
+                         "Özel'den çıkınca yine kaldırılmalı")
+
     def test_diger_sekmeler_cizilir(self):
         self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")
         self.app.yil_ozet_ciz()     # hata fırlatmamalı

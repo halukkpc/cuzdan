@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.3.4"
+SURUM = "1.3.5"
 
 import os
 import sys
@@ -285,7 +285,15 @@ class TakvimPopup(tk.Toplevel):
 
     HAFTA_ADLARI = ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"]
 
+    # Uygulama genelinde tek popup açık olsun: yeni bir takvim açılırken
+    # önce eskisini kapatır (kullanıcı 📅'e üst üste tıklarsa da tek pencere
+    # kalır; başlangıç kutusundan bitiş kutusuna geçince de eski kapanır).
+    _aktif = None
+
     def __init__(self, entry):
+        if TakvimPopup._aktif is not None and TakvimPopup._aktif.winfo_exists():
+            TakvimPopup._aktif.destroy()
+        TakvimPopup._aktif = self
         super().__init__(entry.winfo_toplevel())
         # withdraw + konumlandır + deiconify: Tk'de popup'ı doğru yerde
         # göstermenin standart yolu. Aksi halde Windows pencereyi kendi
@@ -345,7 +353,11 @@ class TakvimPopup(tk.Toplevel):
             # Kısa süreli topmost: ana pencere önde olsa bile üstte açılsın,
             # sonra normal davranışa dönsün (başka pencerelere geçince arkaya alınsın)
             self.attributes("-topmost", True)
-            self.after(200, lambda: self.attributes("-topmost", False))
+            # winfo_exists kontrolü: pencere hızlıca kapatılırsa geç kalmış
+            # callback yok edilmiş pencerede çalışıp "invalid command" hatası
+            # üretmesin
+            self.after(200, lambda: (self.winfo_exists()
+                                      and self.attributes("-topmost", False)))
         except tk.TclError:
             pass
 
@@ -411,6 +423,11 @@ class TakvimPopup(tk.Toplevel):
         self.entry.delete(0, "end")
         self.entry.event_generate("<Return>")
         self.destroy()
+
+    def destroy(self):
+        if TakvimPopup._aktif is self:
+            TakvimPopup._aktif = None
+        super().destroy()
 
 
 
@@ -2540,46 +2557,49 @@ class Cuzdan(tk.Tk):
         # burada yalnızca ekrandaki chip widget'larını kaydediyoruz.
         self._sorgu_kat_chipleri = {}       # ad -> chip Frame
 
-        # Filtre satırı 1: tarih aralığı
-        f1 = tk.Frame(parent, bg=BG)
-        f1.pack(fill="x", padx=14, pady=(14, 6))
-        tk.Label(f1, text="Tarih:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left", padx=(0, 8))
+        # Satır 1: tarih aralığı çipleri
+        self._sorgu_f1 = tk.Frame(parent, bg=BG)
+        self._sorgu_f1.pack(fill="x", padx=14, pady=(14, 6))
+        tk.Label(self._sorgu_f1, text="Tarih:", bg=BG, fg=MUTED, font=FONT_B
+                 ).pack(side="left", padx=(0, 8))
         for kod, etiket in self.SORGU_ARALIKLARI:
-            b = YuvarlakButon(f1, text=etiket, font=FONT, padx=10, pady=4,
+            b = YuvarlakButon(self._sorgu_f1, text=etiket, font=FONT, padx=10, pady=4,
                               bg=SURFACE, fg=MUTED, activebackground=SURF2,
                               activeforeground=FG, border=SURF2,
                               command=lambda k=kod: self._sorgu_aralik_sec(k))
             b.pack(side="left", padx=(0, 4))
             self._sorgu_aralik_dugmeleri[kod] = b
 
-        # Özel aralık kutuları: yalnızca "Özel" seçiliyken etkinleşir.
-        # Her kutunun yanında bir 📅 düğmesi TakvimPopup'u açar.
-        ozel_f = tk.Frame(parent, bg=BG)
-        ozel_f.pack(fill="x", padx=14, pady=(0, 8))
-        tk.Label(ozel_f, text="", bg=BG, width=6).pack(side="left")  # hizalama
-        self._sorgu_bas = self._entry(ozel_f, width=12)
+        # Özel aralık satırı — YALNIZCA "Özel" seçiliyken görünür. Frame
+        # oluşturulur ama pack edilmez; _sorgu_aralik_sec pack/pack_forget yapar.
+        self._sorgu_ozel_f = tk.Frame(parent, bg=BG)
+        tk.Label(self._sorgu_ozel_f, text="", bg=BG, width=6).pack(side="left")
+        self._sorgu_bas = self._entry(self._sorgu_ozel_f, width=12)
         self._sorgu_bas.pack(side="left", padx=(0, 2), ipady=2)
-        YuvarlakButon(ozel_f, text="📅", command=lambda: self._takvim_ac(self._sorgu_bas),
+        YuvarlakButon(self._sorgu_ozel_f, text="📅",
+                     command=lambda: self._takvim_ac(self._sorgu_bas),
                      bg=SURF2, fg=FG, activebackground=BLUE, activeforeground=BTN_FG,
                      font=("Segoe UI", 9), padx=6, pady=2, border=SURF2
                      ).pack(side="left", padx=(0, 6))
-        tk.Label(ozel_f, text="—", bg=BG, fg=MUTED).pack(side="left", padx=4)
-        self._sorgu_bit = self._entry(ozel_f, width=12)
+        tk.Label(self._sorgu_ozel_f, text="—", bg=BG, fg=MUTED
+                 ).pack(side="left", padx=4)
+        self._sorgu_bit = self._entry(self._sorgu_ozel_f, width=12)
         self._sorgu_bit.pack(side="left", padx=(0, 2), ipady=2)
-        YuvarlakButon(ozel_f, text="📅", command=lambda: self._takvim_ac(self._sorgu_bit),
+        YuvarlakButon(self._sorgu_ozel_f, text="📅",
+                     command=lambda: self._takvim_ac(self._sorgu_bit),
                      bg=SURF2, fg=FG, activebackground=BLUE, activeforeground=BTN_FG,
                      font=("Segoe UI", 9), padx=6, pady=2, border=SURF2
                      ).pack(side="left")
-        tk.Label(ozel_f, text="GG.AA.YYYY", bg=BG, fg=MUTED,
+        tk.Label(self._sorgu_ozel_f, text="GG.AA.YYYY", bg=BG, fg=MUTED,
                  font=("Segoe UI", 8)).pack(side="left", padx=(8, 0))
-        for e in (self._sorgu_bas, self._sorgu_bit):
-            e.bind("<Return>", lambda ev: self.sorguyu_calistir())
 
-        # Filtre satırı 2: tür + arama + tutar aralığı
+        # Satır 2: tür + arama + tutar aralığı
+        # Otomatik uygula: filtre kutusunda odak kaybı ya da Enter sorguyu tazeler.
+        # "Uygula" düğmesi bu yüzden gerek yok — arayüz daha temiz.
         f2 = tk.Frame(parent, bg=BG)
         f2.pack(fill="x", padx=14, pady=(4, 8))
         tk.Label(f2, text="Tür:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left", padx=(0, 8))
-        for et, renk in (("Tümü", BLUE), ("Gelir", GREEN), ("Gider", RED)):
+        for et, _ in (("Tümü", BLUE), ("Gelir", GREEN), ("Gider", RED)):
             b = YuvarlakButon(f2, text=et, font=FONT_B, padx=14, pady=4,
                               bg=SURFACE, fg=MUTED, activebackground=SURF2,
                               activeforeground=FG, border=SURF2,
@@ -2590,49 +2610,43 @@ class Cuzdan(tk.Tk):
         tk.Label(f2, text="   Ara:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
         self._sorgu_ara = self._entry(f2, width=18)
         self._sorgu_ara.pack(side="left", padx=(6, 12), ipady=2)
-        self._sorgu_ara.bind("<Return>", lambda e: self.sorguyu_calistir())
 
-        tk.Label(f2, text="Tutar ≥", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        tk.Label(f2, text="Tutar:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
         self._sorgu_min = self._entry(f2, width=10)
-        self._sorgu_min.pack(side="left", padx=(4, 8), ipady=2)
-        tk.Label(f2, text="≤", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self._sorgu_min.pack(side="left", padx=(6, 4), ipady=2)
+        tk.Label(f2, text="–", bg=BG, fg=MUTED).pack(side="left")
         self._sorgu_max = self._entry(f2, width=10)
         self._sorgu_max.pack(side="left", padx=(4, 0), ipady=2)
-        for e in (self._sorgu_min, self._sorgu_max):
+        for e in (self._sorgu_ara, self._sorgu_min, self._sorgu_max,
+                  self._sorgu_bas, self._sorgu_bit):
             e.bind("<Return>", lambda ev: self.sorguyu_calistir())
+            e.bind("<FocusOut>", lambda ev: self.sorguyu_calistir())
 
-        # Filtre satırı 3: kategoriler (chip + Ekle) + kaydedilmiş sorgular
+        # Satır 3: kategoriler (chip + Ekle)
         f3 = tk.Frame(parent, bg=BG)
         f3.pack(fill="x", padx=14, pady=(0, 8))
-        sol = tk.Frame(f3, bg=BG)
-        sol.pack(side="left", fill="x", expand=True)
-        tk.Label(sol, text="Kategoriler:", bg=BG, fg=MUTED, font=FONT_B).pack(
-            side="left", padx=(0, 8), anchor="n")
-        # Chip'ler kompakt bir zeminde soldan sağa sıralanır; içerik boyu
-        # kadar yükselip alçalır — üstteki devasa boşluk artık yok
-        self._sorgu_kat_frame = tk.Frame(sol, bg=SURFACE, padx=4, pady=2)
+        tk.Label(f3, text="Kategoriler:", bg=BG, fg=MUTED, font=FONT_B
+                 ).pack(side="left", padx=(0, 8), anchor="n")
+        self._sorgu_kat_frame = tk.Frame(f3, bg=SURFACE, padx=4, pady=2)
         self._sorgu_kat_frame.pack(side="left", fill="x", expand=True)
 
-        # Kaydedilmiş sorgular
-        sag = tk.Frame(f3, bg=BG)
-        sag.pack(side="right")
-        tk.Label(sag, text="Kayıtlı:", bg=BG, fg=MUTED, font=FONT_B).pack(
-            side="left", padx=(12, 6))
-        self._sorgu_kayitli = ttk.Combobox(sag, state="readonly", width=18, font=FONT)
+        # Satır 4: aksiyonlar — Sıfırla solda, kayıtlı sorgu ortada, Excel sağda
+        f4 = tk.Frame(parent, bg=BG)
+        f4.pack(fill="x", padx=14, pady=(0, 10))
+        self._btn(f4, "Sıfırla", self._sorgu_sifirla, SURFACE, FG).pack(side="left")
+        # Kayıtlı sorgu: seç → yükle, 💾 → kaydet, ✕ → sil (kompakt)
+        tk.Label(f4, text="Kayıtlı sorgu:", bg=BG, fg=MUTED, font=FONT_B
+                 ).pack(side="left", padx=(20, 6))
+        self._sorgu_kayitli = ttk.Combobox(f4, state="readonly", width=18, font=FONT)
         self._sorgu_kayitli.pack(side="left")
         self._sorgu_kayitli.bind("<<ComboboxSelected>>",
                                  lambda e: self._sorgu_yukle())
-        YuvarlakButon(sag, text="💾", command=self._sorgu_kaydet, bg=SURFACE, fg=FG,
-                     font=FONT_B, padx=8, pady=3, border=SURF2).pack(side="left", padx=(4, 0))
-        YuvarlakButon(sag, text="✕", command=self._sorgu_sil, bg=SURFACE, fg=FG,
-                     font=FONT_B, padx=8, pady=3, border=SURF2).pack(side="left", padx=(2, 0))
-
-        # Uygula / Sıfırla / Excel
-        f4 = tk.Frame(parent, bg=BG)
-        f4.pack(fill="x", padx=14, pady=(0, 10))
-        self._btn(f4, "Uygula", self.sorguyu_calistir, BLUE).pack(side="left")
-        self._btn(f4, "Sıfırla", self._sorgu_sifirla, SURFACE, FG).pack(
-            side="left", padx=(6, 0))
+        YuvarlakButon(f4, text="💾", command=self._sorgu_kaydet, bg=SURFACE, fg=FG,
+                     font=FONT_B, padx=8, pady=3, border=SURF2
+                     ).pack(side="left", padx=(4, 0))
+        YuvarlakButon(f4, text="✕", command=self._sorgu_sil, bg=SURFACE, fg=FG,
+                     font=FONT_B, padx=8, pady=3, border=SURF2
+                     ).pack(side="left", padx=(2, 0))
         self._btn(f4, "📊 Excel'e Aktar", self._sorgu_excel_aktar,
                   SURFACE, FG).pack(side="right")
 
@@ -2677,9 +2691,17 @@ class Cuzdan(tk.Tk):
         self._sorgu_durum["aralik"] = kod
         for k, b in self._sorgu_aralik_dugmeleri.items():
             self._dugme_boya(b, k == kod)
-        # Özel dışında tarih kutularını devre dışı gibi göster (bilgi amaçlı)
-        for e in (self._sorgu_bas, self._sorgu_bit):
-            e.config(state="normal" if kod == "ozel" else "disabled")
+        # Özel iken tarih satırı görünür (aralık düğmelerinin hemen altına
+        # yerleşir), diğer aralıklarda ekrandan tamamen kaldırılır — arayüz
+        # gereksiz iki satır kalabalık taşımasın.
+        if hasattr(self, "_sorgu_ozel_f"):
+            if kod == "ozel":
+                self._sorgu_ozel_f.pack(fill="x", padx=14, pady=(0, 8),
+                                         after=self._sorgu_f1)
+                for e in (self._sorgu_bas, self._sorgu_bit):
+                    e.config(state="normal")
+            else:
+                self._sorgu_ozel_f.pack_forget()
         if calistirma:
             self.sorguyu_calistir()
 
@@ -2782,14 +2804,12 @@ class Cuzdan(tk.Tk):
 
     def _sorgu_sifirla(self):
         self._sorgu_durum = self._sorgu_varsayilan_durum()
+        # Aralık son_12 (Özel değil) → _sorgu_ozel_f otomatik gizlenir
         self._sorgu_aralik_sec("son_12", calistirma=False)
         self._sorgu_tur_sec("Tümü", calistirma=False)
         for e in (self._sorgu_ara, self._sorgu_min, self._sorgu_max,
                   self._sorgu_bas, self._sorgu_bit):
-            e.config(state="normal")
             e.delete(0, "end")
-        self._sorgu_bas.config(state="disabled")
-        self._sorgu_bit.config(state="disabled")
         self._sorgu_kategorileri_yenile()
         self.sorguyu_calistir()
 
@@ -3002,12 +3022,9 @@ class Cuzdan(tk.Tk):
             e.insert(0, v)
         for e, v in ((self._sorgu_bas, varsayilan.get("baslangic", "")),
                      (self._sorgu_bit, varsayilan.get("bitis", ""))):
-            e.config(state="normal")
             e.delete(0, "end")
             e.insert(0, v)
-        if varsayilan["aralik"] != "ozel":
-            self._sorgu_bas.config(state="disabled")
-            self._sorgu_bit.config(state="disabled")
+        # Özel satırın gösterme/gizleme'sini _sorgu_aralik_sec zaten yaptı
         # Kategori seçimi doğrudan _sorgu_durum'da; chip'leri yeniden çizelim
         self._sorgu_durum["kategoriler"] = list(varsayilan.get("kategoriler") or [])
         self._sorgu_kategorileri_yenile()

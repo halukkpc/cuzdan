@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""Arayüz + veritabanı tümleşik testleri.
+
+Gerçek bir Tk penceresi (gizli) ve geçici bir veritabanı ile çalışır; her test
+kendi temiz %APPDATA%\\Cuzdan klasörünü alır. Ekranı olmayan bir ortamda
+(başsız sunucu) testler atlanır.
+
+Çalıştırmak için:  python -m unittest -v
+"""
+
+import os
+import shutil
+import tempfile
+import unittest
+from datetime import date
+
+try:
+    import tkinter as tk
+    _kok = tk.Tk()
+    _kok.destroy()
+    EKRAN_VAR = True
+except Exception:                                   # pragma: no cover
+    EKRAN_VAR = False
+
+
+@unittest.skipUnless(EKRAN_VAR, "Tk ekranı yok")
+class ArayuzTest(unittest.TestCase):
+
+    def setUp(self):
+        self.gecici = tempfile.mkdtemp(prefix="cuzdan_test_")
+        self.eski_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = self.gecici
+
+        # Modal diyaloglar testi süresiz kilitler: gösterilenleri kaydedip geç
+        import cuzdan as _c
+        self.diyaloglar = []
+        self._eski_mb = _c.messagebox
+        test = self
+
+        class SessizMesajKutusu:
+            @staticmethod
+            def showinfo(baslik, mesaj, **kw):
+                test.diyaloglar.append(("info", baslik, mesaj))
+
+            @staticmethod
+            def showerror(baslik, mesaj, **kw):
+                test.diyaloglar.append(("error", baslik, mesaj))
+
+            @staticmethod
+            def askyesno(baslik, mesaj, **kw):
+                test.diyaloglar.append(("askyesno", baslik, mesaj))
+                return True
+
+        _c.messagebox = SessizMesajKutusu
+        self.addCleanup(setattr, _c, "messagebox", self._eski_mb)
+
+        from cuzdan import Cuzdan
+        self.app = Cuzdan()
+        self.app.withdraw()
+        self.app.update_idletasks()
+        self.bugun = date.today()
+        self.tarih = self.bugun.strftime("%d.%m.%Y")
+
+    def tearDown(self):
+        try:
+            self.app._kapat()
+        except Exception:
+            pass
+        if self.eski_appdata is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = self.eski_appdata
+        shutil.rmtree(self.gecici, ignore_errors=True)
+
+    # -------------------------------------------------------------- yardımcılar
+    def yaz(self, r, c, metin):
+        self.app.hucre[(r, c)].config(text=metin)
+
+    def satir_gir(self, r, tarih, tur, kat, acik, tutar):
+        for c, deger in enumerate((tarih, tur, kat, acik, tutar), start=1):
+            self.yaz(r, c, deger)
+        self.app._satiri_kaydet(r)
+
+    def kayitlar(self):
+        return self.app.db.execute(
+            "SELECT tarih, tur, kategori, aciklama, tutar FROM kayitlar "
+            "ORDER BY id").fetchall()
+
+    def bos_satir(self, sira=0):
+        return self.app._veri_satir_sirasi[sira]
+
+    # -------------------------------------------------------------- testler
+    def test_binlik_ayiricili_tutar_dogru_kaydedilir(self):
+        """1.0.0'da "12.500" girmek 12,50 ₺ kaydediyordu."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Kira", "temmuz kirası", "12.500")
+        self.assertEqual(self.kayitlar()[0][4], 12500.0)
+        self.assertNotIn(r, self.app._gecersiz_satirlar)
+
+    def test_gecersiz_tarih_kaydi_silmez_isaretler(self):
+        """1.0.0'da tarihi bozmak kaydı sessizce siliyordu."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Kira", "", "12.500")
+        self.yaz(r, 1, "32/13/2026")
+        self.app._satiri_kaydet(r)
+
+        self.assertEqual(len(self.kayitlar()), 1, "kayıt silinmemeliydi")
+        self.assertEqual(self.kayitlar()[0][4], 12500.0, "eski değer korunmalı")
+        self.assertIn(r, self.app._gecersiz_satirlar)
+        self.assertEqual(self.app.hucre[(r, 0)].cget("text"), "!")
+        self.assertIn("⚠", self.app.durum_etiketi.cget("text"))
+
+    def test_duzeltilince_isaret_kalkar(self):
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Kira", "", "12.500")
+        self.yaz(r, 1, "hatalı")
+        self.app._satiri_kaydet(r)
+        self.yaz(r, 1, self.tarih)
+        self.yaz(r, 5, "13.000,50")
+        self.app._satiri_kaydet(r)
+
+        self.assertEqual(self.kayitlar()[0][4], 13000.5)
+        self.assertNotIn(r, self.app._gecersiz_satirlar)
+        self.assertEqual(self.app.durum_etiketi.cget("text"), "")
+
+    def test_bos_tutar_kaydi_silmez(self):
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Kira", "", "12.500")
+        self.yaz(r, 5, "")
+        self.app._satiri_kaydet(r)
+
+        self.assertEqual(len(self.kayitlar()), 1)
+        self.assertIn(r, self.app._gecersiz_satirlar)
+
+    def test_acik_silme_ve_geri_alma(self):
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gelir", "Maaş", "", "85.000")
+        self.assertEqual(self.kayitlar()[0][4], 85000.0)
+
+        self.app._kaydi_sil(r, sor=False)
+        self.assertEqual(len(self.kayitlar()), 0)
+
+        self.app._geri_al()
+        self.assertEqual(len(self.kayitlar()), 1)
+
+    def test_ozet_kartlari(self):
+        from cuzdan import para
+        self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Kira", "", "13.000,50")
+        self.satir_gir(self.bos_satir(1), self.tarih, "Gelir", "Maaş", "", "85.000")
+        self.app.listele()
+
+        self.assertEqual(self.app.l_gider.cget("text"), para(13000.5))
+        self.assertEqual(self.app.l_gelir.cget("text"), para(85000.0))
+        self.assertEqual(self.app.l_bakiye.cget("text"), para(85000.0 - 13000.5))
+
+    def test_arama_tum_kayitlarda_calisir(self):
+        """1.0.0'da arama yalnızca seçili ayı tarıyordu."""
+        self.app.db.execute(
+            "INSERT INTO kayitlar (tarih, tur, kategori, aciklama, tutar) "
+            "VALUES ('2019-03-15', 'Gider', 'Market', 'eski peynir', 42.0)")
+        self.app.db.commit()
+
+        self.app.f_ara.insert(0, "peynir")
+        self.app.listele()
+        gorunen = [self.app.hucre[(r, 4)].cget("text")
+                   for r in self.app._veri_satir_sirasi if self.app.satir_dbid.get(r)]
+        self.assertIn("eski peynir", gorunen)
+        self.assertIn("🔎", self.app.durum_etiketi.cget("text"))
+
+        self.app.f_ara.delete(0, "end")
+        self.app.listele()
+        gorunen = [self.app.hucre[(r, 4)].cget("text")
+                   for r in self.app._veri_satir_sirasi if self.app.satir_dbid.get(r)]
+        self.assertNotIn("eski peynir", gorunen, "arama silinince ay filtresi dönmeli")
+
+    def test_tum_yil_sekmesi(self):
+        self.satir_gir(self.bos_satir(0), f"05.01.{self.bugun.year}",
+                       "Gider", "Market", "", "100")
+        self.satir_gir(self.bos_satir(1), f"05.12.{self.bugun.year}",
+                       "Gider", "Market", "", "200")
+
+        # Seçili ayın dışına kaydedilen satır için kullanıcı bilgilendirilmeli
+        self.assertTrue(any(t == "info" for t, _, _ in self.diyaloglar),
+                        "ay dışına kayıt bildirimi gösterilmeli")
+
+        self.app._ay_sec(0)
+        self.assertEqual(self.app.secili_ay, 0)
+        gorunen = [r for r in self.app._veri_satir_sirasi if self.app.satir_dbid.get(r)]
+        self.assertEqual(len(gorunen), 2, "Tüm Yıl iki ayı da göstermeli")
+        self.assertEqual(self.app._varsayilan_tarih().year, self.bugun.year)
+
+    def test_metin_onarimi_bir_kez_calisir(self):
+        satir = self.app.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='metin_onarim_surum'").fetchone()
+        self.assertIsNotNone(satir, "göç bayrağı yazılmalı")
+
+        # Bozuk metin ekleyip şemayı yeniden kur: bayrak yüzünden onarım
+        # TEKRAR çalışmamalı (her açılışta tüm tabloyu taramanın önlenmesi)
+        self.app.db.execute(
+            "INSERT INTO kayitlar (tarih, tur, kategori, aciklama, tutar) "
+            "VALUES ('2026-01-01', 'Gider', 'Market', 'Ulaþým', 5.0)")
+        self.app.db.commit()
+        self.app._semayi_kur()
+        kalan = self.app.db.execute(
+            "SELECT aciklama FROM kayitlar WHERE tutar=5.0").fetchone()[0]
+        self.assertEqual(kalan, "Ulaþým")
+
+    def test_tema_degisimi_arayuzu_bozmaz(self):
+        self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")
+        eski_tema = self.app.tema
+        self.app._tema_degistir()
+        self.app.update_idletasks()
+
+        self.assertNotEqual(self.app.tema, eski_tema)
+        self.assertTrue(self.app.durum_etiketi.winfo_exists())
+        self.assertTrue(self.app._veri_satir_sirasi)
+        self.assertEqual(len(self.kayitlar()), 1)
+
+    def test_diger_sekmeler_cizilir(self):
+        self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")
+        self.app.yil_ozet_ciz()     # hata fırlatmamalı
+        self.app.grafik_ciz()
+        self.assertIn(str(self.bugun.year), self.app.yil_ozet_baslik.cget("text"))
+
+
+if __name__ == "__main__":
+    unittest.main()

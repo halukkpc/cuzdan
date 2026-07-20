@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
+# Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
+SURUM = "1.1.0"
+
 import os
 import sys
 import glob
@@ -52,6 +55,10 @@ GIDER_KAT = ["Market", "Kira", "Fatura", "Ulaşım", "Sağlık",
 # kullanıcıların veritabanına yeni varsayılanlar bir kez eklenir.
 VARSAYILAN_KAT_SURUM = 2
 
+# Bozuk Türkçe metin onarımı tek seferlik bir göçtür; onarım kuralları
+# değiştiğinde bu sayı artırılır ve göç bir kez daha çalıştırılır.
+METIN_ONARIM_SURUM = 1
+
 # Türkçe klavye (cp1254) baytlarının Windows sistem kod sayfası (cp1252) ile
 # yanlış yorumlanması sonucu bozulan karakterler: þ→ş ð→ğ ý→ı (ve büyükleri)
 TR_BOZUK_TABLO = str.maketrans("þÞðÐýÝ", "şŞğĞıİ")
@@ -98,6 +105,40 @@ def tr_kucuk(s):
 def para(n):
     s = f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return s + " ₺"
+
+
+def tutar_coz(metin):
+    """Türkçe biçimli tutar metnini sayıya çevirir; çözülemezse None döner.
+
+    Nokta HER ZAMAN binlik ayırıcıdır ("1.500" → 1500), virgül ondalık
+    ayırıcıdır ("1.500,50" → 1500.5). Önceki sürüm virgül yoksa noktayı
+    ondalık sayıyordu ve "1.500" sessizce 1,50 ₺ olarak kaydediliyordu.
+
+    Belirsiz gruplama (örn. "1.5") kabul EDİLMEZ: yanlış tutarı sessizce
+    kaydetmektense satırı kaydedilmemiş bırakıp kullanıcıyı uyarmak yeğdir.
+    """
+    if metin is None:
+        return None
+    m = metin.replace("₺", "").replace(" ", "").replace(" ", "")
+    for isaret in ("+", "−", "-"):
+        m = m.replace(isaret, "")
+    m = m.strip()
+    if not m or m.count(",") > 1:
+        return None
+    tam, _, kesir = m.partition(",")
+    if kesir and not kesir.isdigit():
+        return None
+    parcalar = (tam or "0").split(".")
+    if not all(p.isdigit() for p in parcalar):
+        return None
+    # Binlik gruplama: ilk grup 1-3 hane, sonraki gruplar tam 3 hane
+    if len(parcalar) > 1 and (len(parcalar[0]) > 3
+                              or any(len(p) != 3 for p in parcalar[1:])):
+        return None
+    try:
+        return float(f"{''.join(parcalar)}.{kesir or 0}")
+    except ValueError:
+        return None
 
 
 def _yuvarlak_nokta(x1, y1, x2, y2, r):
@@ -228,7 +269,7 @@ class YuvarlakPanel(tk.Canvas):
 class Cuzdan(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Cüzdan — Gelir Gider Takibi")
+        self.title(f"Cüzdan {SURUM} — Gelir Gider Takibi")
         self.geometry("1265x700")  # varsayılan genişlik %10 artırıldı (1150 -> 1265)
         self.minsize(980, 600)
         try:
@@ -315,7 +356,22 @@ class Cuzdan(tk.Tk):
             self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
                             "VALUES ('kategori_surum', ?)", (str(VARSAYILAN_KAT_SURUM),))
 
-        # Daha önce bozuk kod sayfasıyla kaydedilmiş Türkçe metinleri onar
+        # Metin onarımı tek seferlik bir göçtür: bayrağı veritabanında tutulur,
+        # böylece her açılışta tüm kayıtlar taranmaz (büyük veride açılışı
+        # yavaşlatıyordu). Yedekten dönülen eski bir dosyada bayrak yoksa
+        # onarım orada yeniden çalışır — istenen davranış budur.
+        onarim_r = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='metin_onarim_surum'").fetchone()
+        if (int(onarim_r[0]) if onarim_r else 0) < METIN_ONARIM_SURUM:
+            self._metinleri_onar()
+            self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                            "VALUES ('metin_onarim_surum', ?)",
+                            (str(METIN_ONARIM_SURUM),))
+        self.db.commit()
+
+    def _metinleri_onar(self):
+        """Tek seferlik veri göçü: bozuk kod sayfasıyla kaydedilmiş Türkçe
+        metinleri düzeltir ve yazım hatalı kategori adlarını birleştirir."""
         for kid, kat, acik in self.db.execute(
                 "SELECT id, kategori, aciklama FROM kayitlar").fetchall():
             y_kat, y_acik = self._turkce_duzelt(kat), self._turkce_duzelt(acik or "")
@@ -341,7 +397,6 @@ class Cuzdan(tk.Tk):
                 self.db.execute("INSERT OR IGNORE INTO kategoriler (tur, ad) "
                                 "VALUES (?, ?)", (tur, dogru))
             self.db.execute("DELETE FROM kategoriler WHERE ad=?", (yanlis,))
-        self.db.commit()
 
     @staticmethod
     def _turkce_duzelt(s):
@@ -488,7 +543,9 @@ class Cuzdan(tk.Tk):
         tk.Label(sol, text="💰 Cüzdan", bg=PANEL, fg=FG,
                  font=("Segoe UI", 18, "bold")).pack(pady=(20, 2))
         tk.Label(sol, text="Gelir Gider Takibi", bg=PANEL, fg=MUTED,
-                 font=FONT).pack(pady=(0, 14))
+                 font=FONT).pack(pady=(0, 0))
+        tk.Label(sol, text=f"sürüm {SURUM}", bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(pady=(0, 14))
 
         # Alt düğmeler (tema + geri yükle) önce yerleşsin ki kategori paneli
         # ortada kalan alanı doldursun
@@ -599,6 +656,10 @@ class Cuzdan(tk.Tk):
             b = self._sekme_dugmesi(self.ay_bar, ay_adi, lambda a=i: self._ay_sec(a))
             b.pack(side="left")
             self.ay_dugmeleri[i] = b
+        # 0 = "Tüm Yıl": ay kısıtı kalkar, seçili yılın tamamı listelenir
+        b = self._sekme_dugmesi(self.ay_bar, "Tüm Yıl", lambda: self._ay_sec(0))
+        b.pack(side="left", padx=(8, 0))
+        self.ay_dugmeleri[0] = b
 
         self._sekmeleri_boya()
 
@@ -677,6 +738,8 @@ class Cuzdan(tk.Tk):
         self.satir_dbid = {}         # veri satırı r -> veritabanı id (yoksa None)
         self.satir_tur = {}          # veri satırı r -> "Gelir"/"Gider"/None
         self._veri_satir_sirasi = [] # veri satırlarının görsel sırası
+        self._satir_no = {}          # r -> 1 tabanlı satır numarası (O(1) arama)
+        self._gecersiz_satirlar = {} # r -> kaydedilmeme gerekçesi
         self._secili_satir = None    # silme için seçili satır
         self._secili_sutun = None    # başlığı vurgulanan sütun
         self._sonraki_r = 2
@@ -699,12 +762,20 @@ class Cuzdan(tk.Tk):
         self._sag_tik_menu.add_command(label="🗑 Kaydı Sil",
                                        command=lambda: self._kaydi_sil())
 
+        # Kaydedilemeyen satırın gerekçesi buraya yazılır (bkz. _satir_gecersiz)
+        self.durum_etiketi = tk.Label(tab_kayit, text="", bg=BG, fg=RED,
+                                      font=("Segoe UI", 9, "bold"), justify="left",
+                                      anchor="w", wraplength=900)
+        self.durum_etiketi.pack(fill="x", pady=(6, 0))
+
         tk.Label(tab_kayit, text="İpucu: Excel gibi çalışır — ok tuşlarıyla gezinin, yazmaya "
                  "başlayın ya da F2 / çift tıklama ile düzenleyin. Enter alt satıra, Tab yan "
                  "hücreye geçer. Delete temizler, Ctrl+C/V kopyalar-yapıştırır, Ctrl+Z geri alır. "
-                 "Satır numarasına tıklayınca tüm satır, başlığa tıklayınca tüm sütun seçilir.",
+                 "Satır numarasına tıklayınca tüm satır, başlığa tıklayınca tüm sütun seçilir. "
+                 "Kaydı silmek için satır numarasına tıklayıp Delete'e basın. "
+                 "Tutarlarda nokta binlik, virgül kuruş ayırıcıdır (1.500,50).",
                  bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
-                 wraplength=900).pack(anchor="w", pady=(6, 2))
+                 wraplength=900).pack(anchor="w", pady=(2, 2))
 
         # -- Yıllık Özet
         yil_ust = tk.Frame(tab_yil, bg=BG)
@@ -928,9 +999,11 @@ class Cuzdan(tk.Tk):
 
     def _varsayilan_tarih(self):
         bugun = date.today()
-        if (self.secili_yil, self.secili_ay) == (bugun.year, bugun.month):
+        # "Tüm Yıl" (0) seçiliyken: aynı yıldaysak bugün, değilse yılın 1 Ocak'ı
+        ay = self.secili_ay or (bugun.month if self.secili_yil == bugun.year else 1)
+        if (self.secili_yil, ay) == (bugun.year, bugun.month):
             return bugun
-        return date(self.secili_yil, self.secili_ay, 1)
+        return date(self.secili_yil, ay, 1)
 
     def _yil_sec(self, yil):
         self.secili_yil = yil
@@ -1029,7 +1102,9 @@ class Cuzdan(tk.Tk):
         return lbl
 
     def _satir_rengi(self, r, tur):
-        no = self._veri_satir_sirasi.index(r) + 1
+        """Zebra deseni + tür rengi. Satır numarası O(1) sözlükten okunur;
+        eskiden her hücre için liste taranıyordu ve ızgara kurulumu O(n²) idi."""
+        no = self._satir_no.get(r, 1)
         bg = ZEBRA if no % 2 == 0 else SURFACE
         fg = GREEN if tur == "Gelir" else RED if tur == "Gider" else FG
         return bg, fg
@@ -1038,9 +1113,9 @@ class Cuzdan(tk.Tk):
         self.satir_dbid[r] = dbid
         self.satir_tur[r] = tur
         self._veri_satir_sirasi.append(r)
+        self._satir_no[r] = len(self._veri_satir_sirasi)
         bg, fg = self._satir_rengi(r, tur)
-        no = self._hucre(r, 0, str(self._veri_satir_sirasi.index(r) + 1),
-                         SURF2, MUTED, kalin=True)
+        no = self._hucre(r, 0, str(self._satir_no[r]), SURF2, MUTED, kalin=True)
         # Satır numarasına tıklama Excel'deki gibi TÜM satırı seçer
         no.bind("<Button-1>", lambda e, rr=r: self._aktif_hucre_ayarla(rr, 1, kip="satir"))
         no.bind("<Button-3>", lambda e, rr=r: self._sag_tik_menu_ac(e, rr))
@@ -1061,19 +1136,29 @@ class Cuzdan(tk.Tk):
 
     def _satir_no_yenile(self):
         for i, r in enumerate(self._veri_satir_sirasi, start=1):
+            self._satir_no[r] = i
             w = self.hucre.get((r, 0))
             if w:
-                w.config(text=str(i))
+                w.config(text="!" if r in self._gecersiz_satirlar else str(i))
+
+    def _satir_no_boya(self, r):
+        """Satır numarası hücresinin rengi: seçili > kaydedilmedi > normal."""
+        w = self.hucre.get((r, 0))
+        if not w or not w.winfo_exists():
+            return
+        if r == self._secili_satir:
+            renk, yazi = BLUE, BTN_FG
+        elif r in self._gecersiz_satirlar:
+            renk, yazi = RED, BTN_FG
+        else:
+            renk, yazi = SURF2, MUTED
+        w.config(bg=renk, fg=yazi, highlightbackground=renk)
 
     def _satir_sec(self, r):
-        if self._secili_satir is not None:
-            eski = self.hucre.get((self._secili_satir, 0))
-            if eski:
-                eski.config(bg=SURF2, fg=MUTED, highlightbackground=SURF2)
-        self._secili_satir = r
-        yeni = self.hucre.get((r, 0))
-        if yeni:
-            yeni.config(bg=BLUE, fg=BTN_FG, highlightbackground=BLUE)
+        eski, self._secili_satir = self._secili_satir, r
+        if eski is not None and eski != r:
+            self._satir_no_boya(eski)
+        self._satir_no_boya(r)
 
     def _sutun_vurgu(self, c, acik):
         w = self.hucre.get((0, c))
@@ -1086,7 +1171,7 @@ class Cuzdan(tk.Tk):
         """Vurgu kaldırılınca hücrenin dönmesi gereken arka plan."""
         if r == 0 or c == 0:
             return SURF2
-        if r not in self._veri_satir_sirasi:
+        if r not in self._satir_no:
             return SURFACE
         return self._satir_rengi(r, self.satir_tur.get(r))[0]
 
@@ -1135,6 +1220,7 @@ class Cuzdan(tk.Tk):
         self._sutun_vurgu(c, True)
         if gorunur:
             self._hucreyi_gorunur_yap(r)
+        self._durumu_guncelle()  # gerekçe, üzerinde durulan satıra göre değişir
         self.izg_canvas.focus_set()
 
     def _hucreyi_gorunur_yap(self, r):
@@ -1188,10 +1274,8 @@ class Cuzdan(tk.Tk):
 
     # ------------------------------------------------------------ Klavye (Excel tuş haritası)
     def _satir_indeksi(self, r):
-        try:
-            return self._veri_satir_sirasi.index(r)
-        except ValueError:
-            return None
+        no = self._satir_no.get(r)
+        return None if no is None else no - 1
 
     def _hucre_tasi(self, dr, dc, sar=False):
         """Aktif hücreyi taşır. sar=True (Tab) satır sonunda alt satırın başına
@@ -1245,7 +1329,7 @@ class Cuzdan(tk.Tk):
         elif ks == "Home":
             self._aktif_hucre_ayarla(satirlar[0] if ctrl else r, 1)
         elif ks == "End":
-            self._aktif_hucre_ayarla(satirlar[-1] if ctrl else r, son_c if not ctrl else son_c)
+            self._aktif_hucre_ayarla(satirlar[-1] if ctrl else r, son_c)
         elif ks == "Prior":
             self._hucre_tasi(-self._sayfa_satiri(), 0)
         elif ks == "Next":
@@ -1334,9 +1418,12 @@ class Cuzdan(tk.Tk):
         r, c = self._aktif_hucre
         alan = IZGARA_KOLONLAR[c - 1][0]
         if alan == "tutar":
-            deger = deger.replace("₺", "").replace(" ", "").strip()
-            if not self._tutar_gecerli(deger):
+            # Panodan geleni tek doğru yerden geçir: "1.500" gibi bir değer
+            # burada da 1,50 ₺ olarak yorumlanmamalı
+            sayi = tutar_coz(deger)
+            if sayi is None or sayi <= 0:
                 return "break"
+            deger = para(sayi)
         elif alan == "tur" and deger not in ("", "Gelir", "Gider"):
             return "break"
         w = self.hucre.get((r, c))
@@ -1480,9 +1567,8 @@ class Cuzdan(tk.Tk):
         return metin.count(",") <= 1
 
     def _alt_satir(self, r):
-        try:
-            i = self._veri_satir_sirasi.index(r)
-        except ValueError:
+        i = self._satir_indeksi(r)
+        if i is None:
             return None
         return self._veri_satir_sirasi[i + 1] if i + 1 < len(self._veri_satir_sirasi) else None
 
@@ -1539,29 +1625,48 @@ class Cuzdan(tk.Tk):
 
     def _satiri_kaydet(self, r):
         """Satırı doğrular ve veritabanına yazar; başarılıysa yerinde biçimler.
-        Tüm ızgarayı yeniden kurmaz — başka hücreye tıklama tek seferde çalışır."""
+        Tüm ızgarayı yeniden kurmaz — başka hücreye tıklama tek seferde çalışır.
+
+        Geçersiz/eksik satır SİLİNMEZ: "kaydedilmedi" diye işaretlenir ve
+        veritabanındaki son geçerli hali korunur. (Eskiden tarihi yanlış yazmak
+        ya da bir hücreyi temizlemek kaydı sessizce siliyordu.) Silmek için
+        satırı seçip Delete, sağ tık menüsü veya Sil düğmesi kullanılır."""
         if r not in self.satir_dbid:
             return
         tarih_metni, tur, kategori, aciklama, tutar_metni = self._satir_degerleri(r)
-        tutar_ham = (tutar_metni.replace("₺", "").replace("+", "")
-                     .replace("−", "").replace("-", "").strip())
-        if not (tarih_metni and tur in ("Gelir", "Gider") and kategori and tutar_ham):
-            return self._gecersizse_sil(r)  # satır eksik: yeni satırda bekle, kayıtlıysa sil
+        yeni_kayit = self.satir_dbid.get(r) is None
+
+        eksikler = [ad for ad, deger in (("Tarih", tarih_metni), ("Tür", tur),
+                                         ("Kategori", kategori), ("Tutar", tutar_metni))
+                    if not deger]
+        if eksikler:
+            # Henüz kaydedilmemiş boş satırda bu olağandır (kullanıcı yazmayı
+            # sürdürüyor) — uyarma; kayıtlı satırda ise eksiği bildir.
+            self._satir_gecersiz(r, None if yeni_kayit else
+                                 "Kaydedilmedi — eksik alan: " + ", ".join(eksikler))
+            return
+        if tur not in ("Gelir", "Gider"):
+            self._satir_gecersiz(r, "Kaydedilmedi — Tür yalnızca 'Gelir' ya da 'Gider' olabilir.")
+            return
         try:
             tarih = datetime.strptime(tarih_metni, "%d.%m.%Y").date()
         except ValueError:
-            return self._gecersizse_sil(r)
-        try:
-            tutar = float(tutar_ham.replace(".", "").replace(",", ".")
-                          if "," in tutar_ham else tutar_ham.replace(",", "."))
-            if tutar <= 0:
-                return self._gecersizse_sil(r)
-        except ValueError:
-            return self._gecersizse_sil(r)
+            self._satir_gecersiz(
+                r, f"Kaydedilmedi — tarih GG.AA.YYYY biçiminde olmalı ('{tarih_metni}').")
+            return
+        tutar = tutar_coz(tutar_metni)
+        if tutar is None:
+            self._satir_gecersiz(
+                r, f"Kaydedilmedi — tutar okunamadı ('{tutar_metni}'). "
+                   "Örnek: 1.500,50  (nokta binlik, virgül kuruş ayırıcıdır)")
+            return
+        if tutar <= 0:
+            self._satir_gecersiz(r, "Kaydedilmedi — tutar sıfırdan büyük olmalı.")
+            return
+        self._satir_gecersiz(r, None)
 
         veriler = (tarih.isoformat(), tur, kategori, aciklama, tutar)
         dbid = self.satir_dbid.get(r)
-        yeni_kayit = dbid is None
         # Excel gibi sessiz kaydetme — onay sorulmaz, yanlışlık Ctrl+Z ile alınır
         if yeni_kayit:
             cur = self.db.execute(
@@ -1633,23 +1738,41 @@ class Cuzdan(tk.Tk):
         self._editoru_bitir()
         self._kaydi_sil()
 
-    def _gecersizse_sil(self, r):
-        """Kayıtlı bir satır eksik/geçersiz hale getirildiyse (ör. Tutar hücresi
-        temizlendi) kaydı siler — böylece ızgarada görünen ile veritabanındaki
-        hep aynı kalır. Ctrl+Z ile geri alınabilir."""
-        dbid = self.satir_dbid.get(r)
-        if dbid is None:
-            return  # zaten kaydedilmemiş boş satır: bekle
-        eski = self.db.execute(
-            "SELECT tarih, tur, kategori, aciklama, tutar FROM kayitlar WHERE id=?",
-            (dbid,)).fetchone()
-        self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
-        self.db.commit()
-        if eski:
-            self._geri_al_kaydet(("sil", dbid, eski, None))
-        self.satir_dbid[r] = None
-        self.satir_tur[r] = None
-        self._ozetleri_guncelle()
+    def _satir_gecersiz(self, r, mesaj):
+        """Satırı 'kaydedilmedi' olarak işaretler; `mesaj` None ise işareti
+        kaldırır. İşaretli satırın numara hücresi kırmızı '!' gösterir ve
+        gerekçe ızgaranın altındaki durum çubuğunda yazar."""
+        if mesaj is None:
+            self._gecersiz_satirlar.pop(r, None)
+        else:
+            self._gecersiz_satirlar[r] = mesaj
+        w = self.hucre.get((r, 0))
+        if w and w.winfo_exists():
+            no = self._satir_no.get(r)
+            w.config(text="!" if mesaj else ("" if no is None else str(no)))
+        self._satir_no_boya(r)
+        self._durumu_guncelle()
+
+    def _durumu_guncelle(self):
+        """Durum çubuğu: önce kaydedilemeyen satırın gerekçesi (kırmızı),
+        o yoksa arama kapsamı bildirimi (soluk)."""
+        etiket = getattr(self, "durum_etiketi", None)
+        if etiket is None or not etiket.winfo_exists():
+            return
+        if self._gecersiz_satirlar:
+            aktif_r = self._aktif_hucre[0] if self._aktif_hucre else None
+            mesaj = self._gecersiz_satirlar.get(aktif_r)
+            if mesaj is None:
+                mesaj = next(iter(self._gecersiz_satirlar.values()))
+            sayi = len(self._gecersiz_satirlar)
+            if sayi > 1:
+                mesaj += f"   ({sayi} satır kaydedilmedi)"
+            etiket.config(text="⚠ " + mesaj, fg=RED)
+        elif self.f_ara.get().strip():
+            etiket.config(text="🔎 Arama tüm kayıtlarda yapılıyor — ay/yıl seçimi "
+                               "geçici olarak devre dışı.", fg=MUTED)
+        else:
+            etiket.config(text="", fg=RED)
 
     def _kaydi_sil(self, r=None, sor=True):
         if r is None:
@@ -1673,16 +1796,27 @@ class Cuzdan(tk.Tk):
 
     # ------------------------------------------------------------ Listeleme
     def _filtreli_sorgu(self):
-        sql = ("SELECT id, tarih, tur, kategori, aciklama, tutar FROM kayitlar "
-               "WHERE substr(tarih, 1, 7) = ?")
-        p = [f"{self.secili_yil}-{self.secili_ay:02d}"]
+        """Izgarayı, özet kartlarını ve Excel aktarımını besleyen tek sorgu.
+
+        Kapsam: arama kutusu doluyken TÜM kayıtlar taranır (kullanıcı arama
+        yaptığında seçili ayla sınırlı kalmasını beklemiyor), boşken seçili ay
+        — ya da "Tüm Yıl" seçiliyse (secili_ay == 0) seçili yılın tamamı."""
+        sql = "SELECT id, tarih, tur, kategori, aciklama, tutar FROM kayitlar WHERE 1=1"
+        p = []
+        ara = self._turkce_duzelt(self.f_ara.get().strip())
+        if not ara:
+            if self.secili_ay:
+                sql += " AND substr(tarih, 1, 7) = ?"
+                p.append(f"{self.secili_yil}-{self.secili_ay:02d}")
+            else:
+                sql += " AND substr(tarih, 1, 4) = ?"
+                p.append(str(self.secili_yil))
         if self.f_tur.get() not in ("", "Tümü"):
             sql += " AND tur = ?"
             p.append(self.f_tur.get())
         if self.f_kategori.get() not in ("", "Tümü"):
             sql += " AND kategori = ?"
             p.append(self.f_kategori.get())
-        ara = self._turkce_duzelt(self.f_ara.get().strip())
         if ara:
             # trkucuk: SQLite LIKE'ı yalnızca ASCII harfleri katlar; "şeker"
             # araması "Şeker" kaydını bulamıyordu
@@ -1730,6 +1864,8 @@ class Cuzdan(tk.Tk):
         self.satir_dbid.clear()
         self.satir_tur.clear()
         self._veri_satir_sirasi.clear()
+        self._satir_no.clear()
+        self._gecersiz_satirlar.clear()
         self._vurgulu_hucreler.clear()
         self._secili_satir = None
         self._secili_sutun = None
@@ -1788,6 +1924,7 @@ class Cuzdan(tk.Tk):
             sutun = onceki[1] if onceki else 1
             self._aktif_hucre_ayarla(self._veri_satir_sirasi[sira], sutun,
                                      gorunur=False)
+        self._durumu_guncelle()
 
     # ------------------------------------------------------------ Yıllık Özet
     def yil_ozet_ciz(self):

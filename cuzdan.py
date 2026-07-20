@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.3.1"
+SURUM = "1.3.2"
 
 import os
 import sys
@@ -300,55 +300,46 @@ class TakvimPopup(tk.Toplevel):
         self._yil, self._ay = baslangic.year, baslangic.month
         self._secili = baslangic
 
-        # Üst gezinti çubuğu (◀ Ay Yıl ▶)
+        # Üst gezinti çubuğu (◀ Ay Yıl ▶ ✕)
         ust = tk.Frame(self, bg=SURFACE)
         ust.pack(fill="x", padx=6, pady=(6, 2))
-        tk.Label(ust, text="◀", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
-                 cursor="hand2").pack(side="left")
-        ust.winfo_children()[-1].bind("<Button-1>", lambda e: self._ay_kaydir(-1))
+        sol = tk.Label(ust, text="◀", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
+                       cursor="hand2")
+        sol.pack(side="left")
+        sol.bind("<Button-1>", lambda e: self._ay_kaydir(-1))
         self._ust_etiket = tk.Label(ust, text="", bg=SURFACE, fg=FG,
-                                    font=FONT_B, width=16)
+                                    font=FONT_B, width=14)
         self._ust_etiket.pack(side="left", expand=True)
-        tk.Label(ust, text="▶", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
-                 cursor="hand2").pack(side="right")
-        ust.winfo_children()[-1].bind("<Button-1>", lambda e: self._ay_kaydir(1))
+        kapa = tk.Label(ust, text="✕", bg=SURFACE, fg=MUTED,
+                        font=FONT_B, padx=6, cursor="hand2")
+        kapa.pack(side="right")
+        kapa.bind("<Button-1>", lambda e: self.destroy())
+        sag = tk.Label(ust, text="▶", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
+                       cursor="hand2")
+        sag.pack(side="right")
+        sag.bind("<Button-1>", lambda e: self._ay_kaydir(1))
 
-        # Alt: Bugün kısayolu + Kapat
+        # Alt: Bugün kısayolu + Temizle
         self._grid = tk.Frame(self, bg=SURFACE)
         self._grid.pack(padx=6, pady=(0, 4))
         alt = tk.Frame(self, bg=SURFACE)
         alt.pack(fill="x", padx=6, pady=(0, 6))
-        tk.Label(alt, text="Bugün", bg=SURF2, fg=FG, font=("Segoe UI", 8),
-                 padx=8, pady=2, cursor="hand2").pack(side="left")
-        alt.winfo_children()[-1].bind(
-            "<Button-1>", lambda e: self._gun_sec(date.today()))
-        tk.Label(alt, text="Temizle", bg=SURF2, fg=FG, font=("Segoe UI", 8),
-                 padx=8, pady=2, cursor="hand2").pack(side="right")
-        alt.winfo_children()[-1].bind("<Button-1>", lambda e: self._temizle())
+        bugun_lbl = tk.Label(alt, text="Bugün", bg=SURF2, fg=FG,
+                             font=("Segoe UI", 8), padx=8, pady=2, cursor="hand2")
+        bugun_lbl.pack(side="left")
+        bugun_lbl.bind("<Button-1>", lambda e: self._gun_sec(date.today()))
+        temizle_lbl = tk.Label(alt, text="Temizle", bg=SURF2, fg=FG,
+                               font=("Segoe UI", 8), padx=8, pady=2, cursor="hand2")
+        temizle_lbl.pack(side="right")
+        temizle_lbl.bind("<Button-1>", lambda e: self._temizle())
 
         self._ciz()
         self._konumla()
         self.bind("<Escape>", lambda e: self.destroy())
-        self.bind("<FocusOut>", lambda e: self._focus_disari())
-        # Modalite: yalnızca bu pencere klavye/fare yakalasın, dışarıya tıklama
-        # önce buradan geçsin ki popup kendiliğinden kapanabilsin
-        self.focus_force()
-        self.grab_set()
-
-    def _focus_disari(self):
-        # FocusOut, kendi çocuklarımıza tıklayınca da ateşleyebilir; kısa
-        # bir gecikmeyle gerçek focus'a bak
-        self.after(50, self._focus_kontrol)
-
-    def _focus_kontrol(self):
-        if not self.winfo_exists():
-            return
-        try:
-            odak = self.focus_get()
-        except KeyError:
-            odak = None
-        if odak is None or not str(odak).startswith(str(self)):
-            self.destroy()
+        # Kapatma: Escape veya sağ üstteki ✕. Windows'ta overrideredirect ile
+        # grab_set() uygulamayı kilitliyor; bind_all("<Button-1>") ise başka
+        # tıklama işleyicilerini kırma riski taşıyor. Kullanıcı açık kapatma
+        # (✕ ya da Escape) ile popup'ı sonlandırır.
 
     def _konumla(self):
         e = self.entry
@@ -413,12 +404,6 @@ class TakvimPopup(tk.Toplevel):
         self.entry.event_generate("<Return>")
         self.destroy()
 
-    def destroy(self):
-        try:
-            self.grab_release()
-        except tk.TclError:
-            pass
-        super().destroy()
 
 
 class Cuzdan(tk.Tk):

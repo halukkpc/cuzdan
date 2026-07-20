@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.3.2"
+SURUM = "1.3.3"
 
 import os
 import sys
@@ -288,9 +288,13 @@ class TakvimPopup(tk.Toplevel):
     def __init__(self, entry):
         super().__init__(entry.winfo_toplevel())
         self.entry = entry
-        self.overrideredirect(True)      # başlık çubuğunu gizle (popup görünümü)
+        # NOT: overrideredirect(True) Windows'ta pencereyi bazen hiç
+        # göstermiyor (WM devre dışı olduğu için Tk pencereyi ekrana çekmiyor).
+        # Standart Toplevel + kısa başlık kullanıyoruz; kesin görünür.
+        self.title("Tarih Seç")
+        self.resizable(False, False)
         self.transient(entry.winfo_toplevel())
-        self.configure(bg=SURFACE, bd=1, relief="solid")
+        self.configure(bg=SURFACE)
 
         # Başlangıç: entry doluysa onu yorumla, yoksa bugün
         try:
@@ -300,7 +304,8 @@ class TakvimPopup(tk.Toplevel):
         self._yil, self._ay = baslangic.year, baslangic.month
         self._secili = baslangic
 
-        # Üst gezinti çubuğu (◀ Ay Yıl ▶ ✕)
+        # Üst gezinti çubuğu (◀ Ay Yıl ▶). Kapatma için pencere başlığındaki
+        # X yeterli; ayrıca Escape de kapatır.
         ust = tk.Frame(self, bg=SURFACE)
         ust.pack(fill="x", padx=6, pady=(6, 2))
         sol = tk.Label(ust, text="◀", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
@@ -310,10 +315,6 @@ class TakvimPopup(tk.Toplevel):
         self._ust_etiket = tk.Label(ust, text="", bg=SURFACE, fg=FG,
                                     font=FONT_B, width=14)
         self._ust_etiket.pack(side="left", expand=True)
-        kapa = tk.Label(ust, text="✕", bg=SURFACE, fg=MUTED,
-                        font=FONT_B, padx=6, cursor="hand2")
-        kapa.pack(side="right")
-        kapa.bind("<Button-1>", lambda e: self.destroy())
         sag = tk.Label(ust, text="▶", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
                        cursor="hand2")
         sag.pack(side="right")
@@ -336,10 +337,14 @@ class TakvimPopup(tk.Toplevel):
         self._ciz()
         self._konumla()
         self.bind("<Escape>", lambda e: self.destroy())
-        # Kapatma: Escape veya sağ üstteki ✕. Windows'ta overrideredirect ile
-        # grab_set() uygulamayı kilitliyor; bind_all("<Button-1>") ise başka
-        # tıklama işleyicilerini kırma riski taşıyor. Kullanıcı açık kapatma
-        # (✕ ya da Escape) ile popup'ı sonlandırır.
+        # Pencere ana pencerenin üstünde açılsın (ana pencere maximize'sa
+        # arkada kalmasın)
+        self.lift()
+        try:
+            self.attributes("-topmost", True)
+            self.after(200, lambda: self.attributes("-topmost", False))
+        except tk.TclError:
+            pass
 
     def _konumla(self):
         e = self.entry

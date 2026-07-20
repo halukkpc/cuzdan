@@ -487,7 +487,7 @@ class ArayuzTest(unittest.TestCase):
         self.app._ust_sekme_sec(self.app._tab_sorgu)   # sekmeye geç, çalıştır
         # Varsayılan aralık zaten son_12. Türü Gelir, kategoriyi Maaş yap.
         self.app._sorgu_tur_sec("Gelir", calistirma=False)
-        self.app._sorgu_kat_degiskenleri["Maaş"].set(True)
+        self.app._sorgu_kategori_ekle("Maaş")
         self.app.sorguyu_calistir()
 
         self.assertEqual(self.app._sorgu_kart_sayi.cget("text"), "4",
@@ -522,7 +522,7 @@ class ArayuzTest(unittest.TestCase):
         self._sorgu_kur()
         self.app._ust_sekme_sec(self.app._tab_sorgu)
         self.app._sorgu_tur_sec("Gelir", calistirma=False)
-        self.app._sorgu_kat_degiskenleri["Maaş"].set(True)
+        self.app._sorgu_kategori_ekle("Maaş")
         self.app.sorguyu_calistir()
         sayi_beklenen = self.app._sorgu_kart_sayi.cget("text")
 
@@ -555,7 +555,38 @@ class ArayuzTest(unittest.TestCase):
         self.app.kat_tur = "Gelir"
         self.app.e_kat.insert(0, "Danışmanlık")
         self.app._kat_ekle()
-        self.assertIn("Danışmanlık", self.app._sorgu_kat_degiskenleri)
+        self.assertIn("Danışmanlık", self.app._sorgu_tum_kategoriler())
+
+    def test_takvim_gun_secince_entry_dolar(self):
+        """TakvimPopup: bir güne tıklamak entry'yi GG.AA.YYYY biçiminde
+        doldurur, popup kapanır ve aralık 'Özel'e geçer."""
+        from cuzdan import TakvimPopup
+        from datetime import date
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        # 'Özel' seçili değilken 📅 açılırsa otomatik geçmeli — sadeliği için
+        # takvimi doğrudan test ediyoruz; entry devre dışı olabilir, açalım
+        self.app._sorgu_bas.config(state="normal")
+        pop = TakvimPopup(self.app._sorgu_bas)
+        self.app.update_idletasks()
+        # 15'ini seç (her ayın var)
+        pop._gun_sec(date(pop._yil, pop._ay, 15))
+        beklenen = date(pop._yil, pop._ay, 15).strftime("%d.%m.%Y")
+        self.assertEqual(self.app._sorgu_bas.get(), beklenen)
+        self.assertFalse(pop.winfo_exists(), "gün seçilince popup kapanmalı")
+
+    def test_takvim_ay_kaydirma(self):
+        """◀ / ▶ ile ay değiştirilir; sınırda yıl da değişir."""
+        from cuzdan import TakvimPopup
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_bas.config(state="normal")
+        self.app._sorgu_bas.delete(0, "end"); self.app._sorgu_bas.insert(0, "15.06.2026")
+        pop = TakvimPopup(self.app._sorgu_bas)
+        self.assertEqual((pop._yil, pop._ay), (2026, 6))
+        pop._ay_kaydir(-8)          # Ekim 2025
+        self.assertEqual((pop._yil, pop._ay), (2025, 10))
+        pop._ay_kaydir(5)           # Mart 2026
+        self.assertEqual((pop._yil, pop._ay), (2026, 3))
+        pop.destroy()
 
     def test_diger_sekmeler_cizilir(self):
         self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")

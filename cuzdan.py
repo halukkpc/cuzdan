@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.3.0"
+SURUM = "1.3.1"
 
 import os
 import sys
@@ -275,6 +275,150 @@ class YuvarlakPanel(tk.Canvas):
         self.coords(self._ic_win, m, m)
         self.itemconfigure(self._ic_win, width=max(1, w - 2 * m),
                            height=max(1, h - 2 * m))
+
+
+class TakvimPopup(tk.Toplevel):
+    """Basit takvim seçici. Bir tk.Entry'nin altında GG.AA.YYYY biçiminde
+    tarih üretir. Dışarıya tıklanınca ya da Escape'e basılınca kapanır.
+    Bağımsız bir sınıf — tkcalendar gibi ek paket gerektirmesin diye
+    Tk'nin kendi widget'larıyla yazıldı."""
+
+    HAFTA_ADLARI = ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"]
+
+    def __init__(self, entry):
+        super().__init__(entry.winfo_toplevel())
+        self.entry = entry
+        self.overrideredirect(True)      # başlık çubuğunu gizle (popup görünümü)
+        self.transient(entry.winfo_toplevel())
+        self.configure(bg=SURFACE, bd=1, relief="solid")
+
+        # Başlangıç: entry doluysa onu yorumla, yoksa bugün
+        try:
+            baslangic = datetime.strptime(entry.get().strip(), "%d.%m.%Y").date()
+        except ValueError:
+            baslangic = date.today()
+        self._yil, self._ay = baslangic.year, baslangic.month
+        self._secili = baslangic
+
+        # Üst gezinti çubuğu (◀ Ay Yıl ▶)
+        ust = tk.Frame(self, bg=SURFACE)
+        ust.pack(fill="x", padx=6, pady=(6, 2))
+        tk.Label(ust, text="◀", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
+                 cursor="hand2").pack(side="left")
+        ust.winfo_children()[-1].bind("<Button-1>", lambda e: self._ay_kaydir(-1))
+        self._ust_etiket = tk.Label(ust, text="", bg=SURFACE, fg=FG,
+                                    font=FONT_B, width=16)
+        self._ust_etiket.pack(side="left", expand=True)
+        tk.Label(ust, text="▶", bg=SURFACE, fg=FG, font=FONT_B, padx=8,
+                 cursor="hand2").pack(side="right")
+        ust.winfo_children()[-1].bind("<Button-1>", lambda e: self._ay_kaydir(1))
+
+        # Alt: Bugün kısayolu + Kapat
+        self._grid = tk.Frame(self, bg=SURFACE)
+        self._grid.pack(padx=6, pady=(0, 4))
+        alt = tk.Frame(self, bg=SURFACE)
+        alt.pack(fill="x", padx=6, pady=(0, 6))
+        tk.Label(alt, text="Bugün", bg=SURF2, fg=FG, font=("Segoe UI", 8),
+                 padx=8, pady=2, cursor="hand2").pack(side="left")
+        alt.winfo_children()[-1].bind(
+            "<Button-1>", lambda e: self._gun_sec(date.today()))
+        tk.Label(alt, text="Temizle", bg=SURF2, fg=FG, font=("Segoe UI", 8),
+                 padx=8, pady=2, cursor="hand2").pack(side="right")
+        alt.winfo_children()[-1].bind("<Button-1>", lambda e: self._temizle())
+
+        self._ciz()
+        self._konumla()
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<FocusOut>", lambda e: self._focus_disari())
+        # Modalite: yalnızca bu pencere klavye/fare yakalasın, dışarıya tıklama
+        # önce buradan geçsin ki popup kendiliğinden kapanabilsin
+        self.focus_force()
+        self.grab_set()
+
+    def _focus_disari(self):
+        # FocusOut, kendi çocuklarımıza tıklayınca da ateşleyebilir; kısa
+        # bir gecikmeyle gerçek focus'a bak
+        self.after(50, self._focus_kontrol)
+
+    def _focus_kontrol(self):
+        if not self.winfo_exists():
+            return
+        try:
+            odak = self.focus_get()
+        except KeyError:
+            odak = None
+        if odak is None or not str(odak).startswith(str(self)):
+            self.destroy()
+
+    def _konumla(self):
+        e = self.entry
+        e.update_idletasks()
+        x = e.winfo_rootx()
+        y = e.winfo_rooty() + e.winfo_height() + 2
+        # Ekran altına taşarsa üstüne al
+        self.update_idletasks()
+        ekran_h = self.winfo_screenheight()
+        if y + self.winfo_reqheight() > ekran_h - 20:
+            y = e.winfo_rooty() - self.winfo_reqheight() - 2
+        self.geometry(f"+{x}+{y}")
+
+    def _ay_kaydir(self, delta):
+        toplam = self._yil * 12 + (self._ay - 1) + delta
+        self._yil, ay0 = divmod(toplam, 12)
+        self._ay = ay0 + 1
+        self._ciz()
+
+    def _ciz(self):
+        for w in self._grid.winfo_children():
+            w.destroy()
+        self._ust_etiket.config(text=f"{AYLAR[self._ay - 1]} {self._yil}")
+        for i, ad in enumerate(self.HAFTA_ADLARI):
+            tk.Label(self._grid, text=ad, bg=SURFACE, fg=MUTED,
+                     font=("Segoe UI", 8, "bold"), width=3
+                     ).grid(row=0, column=i, padx=1, pady=1)
+        import calendar
+        bugun = date.today()
+        for hafta_i, hafta in enumerate(
+                calendar.monthcalendar(self._yil, self._ay), start=1):
+            for sut_i, gun in enumerate(hafta):
+                if gun == 0:
+                    continue
+                d = date(self._yil, self._ay, gun)
+                secili = (d == self._secili)
+                bugun_mu = (d == bugun)
+                bg = BLUE if secili else (SURF2 if bugun_mu else SURFACE)
+                fg = BTN_FG if secili else FG
+                b = tk.Label(self._grid, text=str(gun), bg=bg, fg=fg,
+                             font=("Segoe UI", 9), width=3, padx=2, pady=2,
+                             cursor="hand2")
+                b.grid(row=hafta_i, column=sut_i, padx=1, pady=1)
+                b.bind("<Button-1>", lambda e, dd=d: self._gun_sec(dd))
+                if not secili:
+                    b.bind("<Enter>", lambda e, w=b, bmu=bugun_mu:
+                           w.config(bg=SURF2 if not bmu else BLUE, fg=FG))
+                    b.bind("<Leave>", lambda e, w=b, bmu=bugun_mu:
+                           w.config(bg=SURF2 if bmu else SURFACE, fg=FG))
+
+    def _gun_sec(self, d):
+        self.entry.config(state="normal")   # devre dışıysa geçici olarak aç
+        self.entry.delete(0, "end")
+        self.entry.insert(0, d.strftime("%d.%m.%Y"))
+        # Kullanıcı Enter'a basmış gibi olay üret — bu bağlanan Return ateşlesin
+        self.entry.event_generate("<Return>")
+        self.destroy()
+
+    def _temizle(self):
+        self.entry.config(state="normal")
+        self.entry.delete(0, "end")
+        self.entry.event_generate("<Return>")
+        self.destroy()
+
+    def destroy(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        super().destroy()
 
 
 class Cuzdan(tk.Tk):
@@ -678,7 +822,7 @@ class Cuzdan(tk.Tk):
 
         self.ust_sekmeleri = {}
         for etiket, cerceve in (("Kayıtlar", tab_kayit), ("Yıllık Özet", tab_yil),
-                                ("Grafik", tab_grafik), ("🔎 Sorgu", tab_sorgu)):
+                                ("Grafik", tab_grafik), ("Sorgu", tab_sorgu)):
             b = self._sekme_dugmesi(ust_bar, etiket, lambda c=cerceve: self._ust_sekme_sec(c))
             b.pack(side="left")
             self.ust_sekmeleri[cerceve] = b
@@ -2399,7 +2543,9 @@ class Cuzdan(tk.Tk):
         self._sorgu_durum = self._sorgu_varsayilan_durum()
         self._sorgu_aralik_dugmeleri = {}
         self._sorgu_tur_dugmeleri = {}
-        self._sorgu_kat_degiskenleri = {}   # kategori adı -> tk.BooleanVar
+        # Seçili kategoriler _sorgu_durum["kategoriler"] içinde tutulur;
+        # burada yalnızca ekrandaki chip widget'larını kaydediyoruz.
+        self._sorgu_kat_chipleri = {}       # ad -> chip Frame
 
         # Filtre satırı 1: tarih aralığı
         f1 = tk.Frame(parent, bg=BG)
@@ -2413,15 +2559,24 @@ class Cuzdan(tk.Tk):
             b.pack(side="left", padx=(0, 4))
             self._sorgu_aralik_dugmeleri[kod] = b
 
-        # Özel aralık kutuları: yalnızca "Özel" seçiliyken etkinleşir
+        # Özel aralık kutuları: yalnızca "Özel" seçiliyken etkinleşir.
+        # Her kutunun yanında bir 📅 düğmesi TakvimPopup'u açar.
         ozel_f = tk.Frame(parent, bg=BG)
         ozel_f.pack(fill="x", padx=14, pady=(0, 8))
         tk.Label(ozel_f, text="", bg=BG, width=6).pack(side="left")  # hizalama
         self._sorgu_bas = self._entry(ozel_f, width=12)
-        self._sorgu_bas.pack(side="left", padx=(0, 4), ipady=2)
+        self._sorgu_bas.pack(side="left", padx=(0, 2), ipady=2)
+        YuvarlakButon(ozel_f, text="📅", command=lambda: self._takvim_ac(self._sorgu_bas),
+                     bg=SURF2, fg=FG, activebackground=BLUE, activeforeground=BTN_FG,
+                     font=("Segoe UI", 9), padx=6, pady=2, border=SURF2
+                     ).pack(side="left", padx=(0, 6))
         tk.Label(ozel_f, text="—", bg=BG, fg=MUTED).pack(side="left", padx=4)
         self._sorgu_bit = self._entry(ozel_f, width=12)
-        self._sorgu_bit.pack(side="left", ipady=2)
+        self._sorgu_bit.pack(side="left", padx=(0, 2), ipady=2)
+        YuvarlakButon(ozel_f, text="📅", command=lambda: self._takvim_ac(self._sorgu_bit),
+                     bg=SURF2, fg=FG, activebackground=BLUE, activeforeground=BTN_FG,
+                     font=("Segoe UI", 9), padx=6, pady=2, border=SURF2
+                     ).pack(side="left")
         tk.Label(ozel_f, text="GG.AA.YYYY", bg=BG, fg=MUTED,
                  font=("Segoe UI", 8)).pack(side="left", padx=(8, 0))
         for e in (self._sorgu_bas, self._sorgu_bit):
@@ -2453,20 +2608,17 @@ class Cuzdan(tk.Tk):
         for e in (self._sorgu_min, self._sorgu_max):
             e.bind("<Return>", lambda ev: self.sorguyu_calistir())
 
-        # Filtre satırı 3: kategoriler (çoklu) + kaydedilmiş sorgular
+        # Filtre satırı 3: kategoriler (chip + Ekle) + kaydedilmiş sorgular
         f3 = tk.Frame(parent, bg=BG)
         f3.pack(fill="x", padx=14, pady=(0, 8))
         sol = tk.Frame(f3, bg=BG)
         sol.pack(side="left", fill="x", expand=True)
         tk.Label(sol, text="Kategoriler:", bg=BG, fg=MUTED, font=FONT_B).pack(
-            side="left", padx=(0, 8))
-        # Kategori onay kutuları listesi — kaydırılabilir bir çerçevede
-        kat_dis = YuvarlakPanel(sol, bg=SURFACE, radius=6)
-        kat_dis.pack(side="left", fill="x", expand=True, ipady=2)
-        self._sorgu_kat_frame = tk.Frame(kat_dis.ic, bg=SURFACE)
-        self._sorgu_kat_frame.pack(fill="both", expand=True, padx=6, pady=4)
-        tk.Label(sol, text="  (boş = tümü)", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 8)).pack(side="left")
+            side="left", padx=(0, 8), anchor="n")
+        # Chip'ler kompakt bir zeminde soldan sağa sıralanır; içerik boyu
+        # kadar yükselip alçalır — üstteki devasa boşluk artık yok
+        self._sorgu_kat_frame = tk.Frame(sol, bg=SURFACE, padx=4, pady=2)
+        self._sorgu_kat_frame.pack(side="left", fill="x", expand=True)
 
         # Kaydedilmiş sorgular
         sag = tk.Frame(f3, bg=BG)
@@ -2545,32 +2697,95 @@ class Cuzdan(tk.Tk):
         if calistirma:
             self.sorguyu_calistir()
 
+    def _takvim_ac(self, entry):
+        """Verilen tarih entry'sinin altına TakvimPopup açar. Kullanıcı gün
+        seçerse otomatik olarak 'Özel' aralığa geçer ve sorguyu çalıştırırız."""
+        # 'Özel' seçili değilse önce ona geç ki kutular etkin olsun
+        if self._sorgu_durum.get("aralik") != "ozel":
+            self._sorgu_aralik_sec("ozel", calistirma=False)
+        entry.config(state="normal")
+        TakvimPopup(entry)
+
+    def _sorgu_tum_kategoriler(self):
+        """Tekil kategori listesi (Gelir/Gider ayrımı gözetilmeden), Türkçe
+        sıralı. Sorgu kategori seçici bunları gösterir."""
+        katlar = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT ad FROM kategoriler ORDER BY ad")]
+        return sorted(set(katlar), key=tr_kucuk)
+
     def _sorgu_kategorileri_yenile(self):
-        """Kategori onay kutularını veritabanındaki güncel listeyle yeniden kur."""
-        onceden_secili = {ad for ad, dv in self._sorgu_kat_degiskenleri.items()
-                          if dv.get()}
+        """Kategori chip'lerini ve '+ Ekle' düğmesini yeniden çizer. Seçili
+        kategori listesi _sorgu_durum['kategoriler'] tek doğru kaynaktır."""
+        if not hasattr(self, "_sorgu_kat_frame"):
+            return
+        # Silinen kategorileri seçim listesinden düş (kullanıcı Kayıtlar
+        # sekmesinden kategoriyi silmiş olabilir)
+        tumu = set(self._sorgu_tum_kategoriler())
+        self._sorgu_durum["kategoriler"] = [
+            k for k in self._sorgu_durum["kategoriler"] if k in tumu]
+
         for w in self._sorgu_kat_frame.winfo_children():
             w.destroy()
-        self._sorgu_kat_degiskenleri.clear()
-        katlar = ([r[0] for r in self.db.execute(
-            "SELECT ad FROM kategoriler WHERE tur='Gelir' ORDER BY ad")] +
-                  [r[0] for r in self.db.execute(
-            "SELECT ad FROM kategoriler WHERE tur='Gider' ORDER BY ad")])
-        # Yinelenen adı bir kez göster (kategoriler_tablosunda Gelir/Gider için
-        # aynı ad olabilir; buradaki filtre AD üzerinden çalışır)
-        gorulen = set()
-        for ad in katlar:
-            if ad in gorulen:
-                continue
-            gorulen.add(ad)
-            dv = tk.BooleanVar(value=ad in onceden_secili)
-            cb = tk.Checkbutton(self._sorgu_kat_frame, text=ad, variable=dv,
-                                bg=SURFACE, fg=FG, selectcolor=SURF2,
-                                activebackground=SURFACE, activeforeground=FG,
-                                font=FONT, bd=0, highlightthickness=0,
-                                command=self.sorguyu_calistir)
-            cb.pack(side="left", padx=(0, 8))
-            self._sorgu_kat_degiskenleri[ad] = dv
+        self._sorgu_kat_chipleri.clear()
+        for ad in self._sorgu_durum["kategoriler"]:
+            self._sorgu_chip_ciz(ad)
+        # + Ekle düğmesi: seçilmemiş kategorilerin açılır menüsünü açar
+        self._sorgu_ekle_btn = YuvarlakButon(
+            self._sorgu_kat_frame, text="＋ Ekle", command=self._sorgu_kat_menu_ac,
+            bg=SURF2, fg=FG, activebackground=BLUE, activeforeground=BTN_FG,
+            font=("Segoe UI", 9), padx=10, pady=3, border=SURF2)
+        self._sorgu_ekle_btn.pack(side="left", padx=(0, 4), pady=2)
+        # Seçim yoksa açıklayıcı ipucu göster
+        if not self._sorgu_durum["kategoriler"]:
+            tk.Label(self._sorgu_kat_frame,
+                     text="(hiç kategori seçilmedi — tümü)",
+                     bg=SURFACE, fg=MUTED,
+                     font=("Segoe UI", 9, "italic")).pack(side="left", padx=(6, 0))
+
+    def _sorgu_chip_ciz(self, ad):
+        """Seçili kategoriyi 'ad ×' chip'i olarak paneline ekler."""
+        chip = tk.Frame(self._sorgu_kat_frame, bg=BLUE)
+        chip.pack(side="left", padx=(0, 4), pady=2)
+        tk.Label(chip, text=ad, bg=BLUE, fg=BTN_FG,
+                 font=("Segoe UI", 9, "bold"), padx=8, pady=2).pack(side="left")
+        kaldir = tk.Label(chip, text="×", bg=BLUE, fg=BTN_FG,
+                          font=("Segoe UI", 11, "bold"),
+                          padx=6, pady=2, cursor="hand2")
+        kaldir.pack(side="left")
+        kaldir.bind("<Button-1>", lambda e, a=ad: self._sorgu_kategori_cikar(a))
+        self._sorgu_kat_chipleri[ad] = chip
+
+    def _sorgu_kat_menu_ac(self):
+        """+ Ekle düğmesine tıklandığında henüz seçilmemiş kategorilerin
+        açılır menüsünü gösterir."""
+        secili = set(self._sorgu_durum["kategoriler"])
+        aday = [ad for ad in self._sorgu_tum_kategoriler() if ad not in secili]
+        if not aday:
+            return
+        menu = tk.Menu(self, tearoff=0, bg=SURFACE, fg=FG,
+                       activebackground=BLUE, activeforeground=BTN_FG, font=FONT)
+        for ad in aday:
+            menu.add_command(label=ad,
+                             command=lambda a=ad: self._sorgu_kategori_ekle(a))
+        b = self._sorgu_ekle_btn
+        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def _sorgu_kategori_ekle(self, ad):
+        """Seçime bir kategori ekler ve sorguyu yeniler. Test yardımcısı da
+        aynı yolu kullanır; iki farklı iç yapıya çıkmasın diye tek noktadan."""
+        if ad in self._sorgu_durum["kategoriler"]:
+            return
+        self._sorgu_durum["kategoriler"].append(ad)
+        self._sorgu_kategorileri_yenile()
+        self.sorguyu_calistir()
+
+    def _sorgu_kategori_cikar(self, ad):
+        try:
+            self._sorgu_durum["kategoriler"].remove(ad)
+        except ValueError:
+            return
+        self._sorgu_kategorileri_yenile()
+        self.sorguyu_calistir()
 
     def _sorgu_sifirla(self):
         self._sorgu_durum = self._sorgu_varsayilan_durum()
@@ -2582,8 +2797,7 @@ class Cuzdan(tk.Tk):
             e.delete(0, "end")
         self._sorgu_bas.config(state="disabled")
         self._sorgu_bit.config(state="disabled")
-        for dv in self._sorgu_kat_degiskenleri.values():
-            dv.set(False)
+        self._sorgu_kategorileri_yenile()
         self.sorguyu_calistir()
 
     def _sorgu_durumu_topla(self):
@@ -2595,8 +2809,8 @@ class Cuzdan(tk.Tk):
         if d["aralik"] == "ozel":
             d["baslangic"] = self._sorgu_bas.get().strip()
             d["bitis"] = self._sorgu_bit.get().strip()
-        d["kategoriler"] = [ad for ad, dv in self._sorgu_kat_degiskenleri.items()
-                            if dv.get()]
+        # kategoriler zaten _sorgu_durum içinde; chip'ler onları yansıtıyor
+        d["kategoriler"] = list(self._sorgu_durum.get("kategoriler", []))
         return d
 
     @staticmethod
@@ -2801,9 +3015,9 @@ class Cuzdan(tk.Tk):
         if varsayilan["aralik"] != "ozel":
             self._sorgu_bas.config(state="disabled")
             self._sorgu_bit.config(state="disabled")
-        seci = set(varsayilan.get("kategoriler") or [])
-        for ad2, dv in self._sorgu_kat_degiskenleri.items():
-            dv.set(ad2 in seci)
+        # Kategori seçimi doğrudan _sorgu_durum'da; chip'leri yeniden çizelim
+        self._sorgu_durum["kategoriler"] = list(varsayilan.get("kategoriler") or [])
+        self._sorgu_kategorileri_yenile()
         self.sorguyu_calistir()
 
     def _sorgu_sil(self):

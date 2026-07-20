@@ -76,6 +76,13 @@ IZGARA_KOLONLAR = [
     ("tutar",    "Tutar",    110, 0),
 ]
 
+# Açılır liste (Combobox) olan hücrelerde metnin sağına konan görsel ok. Bu
+# sütunların hücreleri "Gider   ▾" gibi gösterilir; okuma/yapıştırma sırasında
+# _hucre_metni_al ile temizlenir. İki normal boşluk + ok = kopyala/yapıştırda
+# kolayca ayrıştırılır.
+ACILIR_LISTE_ALANLARI = {"tur", "kategori"}
+ACILIR_OK = "  ▾"
+
 
 def veri_klasoru():
     base = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Cuzdan")
@@ -911,13 +918,18 @@ class Cuzdan(tk.Tk):
         self._kat_listesini_yenile()
 
     def _kat_sag_tik(self, event):
-        """Sağ tıklanan kategoriyi önce seç, sonra menüyü aç — böylece komut
-        her zaman tıklanan öğe üzerinde çalışır (boş alana tıklanmışsa açma)."""
+        """Sağ tık menüsü YALNIZCA önceden seçili öğe üzerinde açılır. Seçili
+        değilse yalnızca seç — böylece yanlışlıkla tıklamayla açılmaz ve
+        kullanıcı her zaman hangi kategori üzerinde işlem yapacağını görür."""
         oge = self.kat_liste.identify_row(event.y)
         if not oge:
             return
-        self.kat_liste.selection_set(oge)
-        self.kat_liste.focus(oge)
+        if oge not in self.kat_liste.selection():
+            # İlk sağ tık: kolaylık olsun diye öğeyi seç, ama menüyü açma.
+            # Kullanıcı ikinci sağ tıkla (ya da sol tık + sağ tık) menüyü açar.
+            self.kat_liste.selection_set(oge)
+            self.kat_liste.focus(oge)
+            return
         try:
             self._kat_menusu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1201,6 +1213,22 @@ class Cuzdan(tk.Tk):
                 return
             w = w.master
 
+    @staticmethod
+    def _hucre_metni_goster(c, deger):
+        """Hücrede gösterilecek metin: açılır liste sütunlarında sağa ok konur."""
+        alan = IZGARA_KOLONLAR[c - 1][0] if 1 <= c <= len(IZGARA_KOLONLAR) else None
+        if alan in ACILIR_LISTE_ALANLARI and deger:
+            return f"{deger}{ACILIR_OK}"
+        return deger
+
+    @staticmethod
+    def _hucre_metni_al(c, gorunen):
+        """Kopyalama/kaydetme için hücre metninden görsel oku söker."""
+        alan = IZGARA_KOLONLAR[c - 1][0] if 1 <= c <= len(IZGARA_KOLONLAR) else None
+        if alan in ACILIR_LISTE_ALANLARI and gorunen.endswith(ACILIR_OK):
+            return gorunen[: -len(ACILIR_OK)].rstrip()
+        return gorunen
+
     def _hucre(self, r, c, metin, bg, fg, kalin=False):
         # Her hücrede sabit 2px'lik bir çerçeve payı var; normalde hücrenin kendi
         # rengiyle boyandığı için görünmez, aktif hücrede maviye çevrilir. Kalınlık
@@ -1231,7 +1259,7 @@ class Cuzdan(tk.Tk):
         no.bind("<Button-1>", lambda e, rr=r: self._aktif_hucre_ayarla(rr, 1, kip="satir"))
         no.bind("<Button-3>", lambda e, rr=r: self._sag_tik_menu_ac(e, rr))
         for c, deger in enumerate(degerler, start=1):
-            cl = self._hucre(r, c, deger, bg, fg)
+            cl = self._hucre(r, c, self._hucre_metni_goster(c, deger), bg, fg)
             # Tek tıklama hücreyi seçer, çift tıklama düzenlemeye açar (Excel)
             cl.bind("<Button-1>", lambda e, rr=r, cc=c: self._hucre_sec_tikla(rr, cc))
             cl.bind("<Double-Button-1>", lambda e, rr=r, cc=c: self._hucre_tikla(rr, cc))
@@ -1242,7 +1270,7 @@ class Cuzdan(tk.Tk):
         for c, d in enumerate(degerler, start=1):
             w = self.hucre.get((r, c))
             if w:
-                w.config(text=d, fg=fg)
+                w.config(text=self._hucre_metni_goster(c, d), fg=fg)
         self.satir_tur[r] = tur
 
     def _satir_no_yenile(self):
@@ -1554,10 +1582,11 @@ class Cuzdan(tk.Tk):
     def _hucre_kopyala(self, event=None):
         if self._aktif_hucre is None:
             return None
-        w = self.hucre.get(self._aktif_hucre)
+        r, c = self._aktif_hucre
+        w = self.hucre.get((r, c))
         if w:
             self.clipboard_clear()
-            self.clipboard_append(w.cget("text"))
+            self.clipboard_append(self._hucre_metni_al(c, w.cget("text")))
         return "break"
 
     def _hucre_yapistir(self, event=None):
@@ -1613,7 +1642,7 @@ class Cuzdan(tk.Tk):
                         continue
                     w = self.hucre.get((r, c))
                     if w:
-                        w.config(text=deger)
+                        w.config(text=self._hucre_metni_goster(c, deger))
                 self._satiri_kaydet(r)
                 # Yeni satır + kaydetme sonrası hâlâ dbid yoksa satır eksik ya
                 # da geçersiz demektir. Kullanıcı bloğu bilinçli yapıştırdı,
@@ -1702,17 +1731,20 @@ class Cuzdan(tk.Tk):
             return
         self._aktif_hucre_ayarla(r, c, gorunur=True)
         alan = IZGARA_KOLONLAR[c - 1][0]
-        mevcut = "" if baslangic else lbl.cget("text")
+        # Etiketten okurken görsel oku sıyır — editöre "Gider  ▾" değil "Gider" gelsin
+        etiket_ham = self._hucre_metni_al(c, lbl.cget("text"))
+        mevcut = "" if baslangic else etiket_ham
 
         if alan == "tur":
             widget = ttk.Combobox(self.izgara, values=["Gelir", "Gider"],
                                   state="readonly", font=FONT, width=1)
-            widget.set(self._onek_esle(["Gelir", "Gider"], baslangic, lbl.cget("text"))
+            widget.set(self._onek_esle(["Gelir", "Gider"], baslangic, etiket_ham)
                        if baslangic else (mevcut or "Gider"))
             # Editör açıkken de harfe basmak listede dolaşsın (Gelir ↔ Gider)
             widget.bind("<Key>", lambda e, w=widget: self._combobox_harf(e, w))
         elif alan == "kategori":
-            tur_degeri = self.hucre[(r, 2)].cget("text") or "Gider"
+            tur_degeri = self._hucre_metni_al(
+                2, self.hucre[(r, 2)].cget("text")) or "Gider"
             kats = self._kategorileri_getir(tur_degeri)
             widget = self._tr_bagla(ttk.Combobox(self.izgara, values=kats,
                                                  font=FONT, width=1))
@@ -1807,9 +1839,17 @@ class Cuzdan(tk.Tk):
         if not w.winfo_exists():
             return
         deger = self._turkce_duzelt(w.get().strip())
+        # Tutar hücresinde çıkışta hemen "1.500,00 ₺" biçimine geç — satır
+        # eksik olsa bile kullanıcı girdisinin sayı olarak tanındığını görsün.
+        # (Satır tamamlanınca _satir_bicimle işareti de ekler: "−1.500,00 ₺".)
+        if ed["alan"] == "tutar" and deger:
+            sayi = tutar_coz(deger)
+            if sayi is not None and sayi > 0:
+                deger = para(sayi)
         w.destroy()
+        c = ed["c"]
         if lbl.winfo_exists():
-            lbl.config(text=deger)
+            lbl.config(text=self._hucre_metni_goster(c, deger))
             lbl.grid()  # gizlenen etiketi geri getir
         # Tür seçilir seçilmez satırı renklendir; satır henüz eksik olsa da
         # kullanıcı Gelir/Gider seçimini renkten görebilmeli
@@ -1836,7 +1876,9 @@ class Cuzdan(tk.Tk):
         return "break"
 
     def _satir_degerleri(self, r):
-        return [self.hucre[(r, c)].cget("text").strip() for c in range(1, 6)]
+        # Hücrede gösterilen okları (▾) sıyırıp ham değeri döndür
+        return [self._hucre_metni_al(c, self.hucre[(r, c)].cget("text")).strip()
+                for c in range(1, 6)]
 
     def _satiri_kaydet(self, r):
         """Satırı doğrular ve veritabanına yazar; başarılıysa yerinde biçimler.

@@ -388,6 +388,76 @@ class ArayuzTest(unittest.TestCase):
         katlar = self.app._kategorileri_getir("Gider")
         self.assertIn("Market", katlar, "çakışma olursa eski ad korunmalı")
 
+    def test_tur_ve_kategori_acilir_okla_gosterilir(self):
+        """Bu iki sütunun hücreleri metnin sağında ▾ ile görünür — kullanıcı
+        Combobox olduğunu ilk bakışta görsün. Ok görsel; kaydedilen değer
+        yalnızca 'Gider' olarak kalır."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "", "50")
+        # tür sütunu (2), kategori sütunu (3): ▾ eki içermeli
+        self.assertTrue(self.app.hucre[(r, 2)].cget("text").endswith("▾"),
+                        self.app.hucre[(r, 2)].cget("text"))
+        self.assertTrue(self.app.hucre[(r, 3)].cget("text").endswith("▾"),
+                        self.app.hucre[(r, 3)].cget("text"))
+        # veritabanı hâlâ ok'suz değer barındırıyor
+        self.assertEqual(self.kayitlar()[0][1], "Gider")
+        self.assertEqual(self.kayitlar()[0][2], "Market")
+        # _satir_degerleri de ok'suz geri okuyor
+        degerler = self.app._satir_degerleri(r)
+        self.assertEqual(degerler[1], "Gider")
+        self.assertEqual(degerler[2], "Market")
+        # Tarih/Açıklama/Tutar hücrelerinde ok YOK
+        self.assertNotIn("▾", self.app.hucre[(r, 1)].cget("text"))
+        self.assertNotIn("▾", self.app.hucre[(r, 5)].cget("text"))
+
+    def test_tutar_editorden_cikinca_lira_ile_bicimlensin(self):
+        """Satır eksik olsa bile tutar hücresi editörden çıkınca "1.500,00 ₺"
+        biçiminde görünmeli — kullanıcı sayının tanındığını hemen görsün."""
+        from cuzdan import para
+        r = self.bos_satir()
+        # Yalnızca tutar hücresini doldur (tarih/tür/kat/aciklama boş)
+        self.app._hucre_ac(r, 5)
+        self.app._aktif_ed["widget"].insert(0, "1500")
+        self.app._editoru_bitir()
+        self.assertEqual(self.app.hucre[(r, 5)].cget("text"), para(1500.0),
+                         "editör kapandığında tutar hemen ₺ ile biçimlenmeli")
+        # Satır eksik olduğu için veritabanına yazılmamalı ve "kaydedilmedi"
+        # olarak işaretlenmemeli (yeni boş satır, eksik alanlar olağan)
+        self.assertEqual(len(self.kayitlar()), 0)
+        self.assertNotIn(r, self.app._gecersiz_satirlar)
+
+    def test_sag_tik_secili_olmayan_ogeye_menu_acmaz(self):
+        """Sağ tık, henüz seçili olmayan kategoriye gelirse yalnızca seçer;
+        menüyü açmaz. İkinci sağ tıkta (öğe artık seçili) menü açılır."""
+        self.app.kat_tur = "Gider"
+        # 'Market' seçili değilken sağ tıkla — seçim değişmeli ama menü
+        # açılmamalı. Menünün açılıp açılmadığını doğrudan yakalamak zor;
+        # bunun yerine _kat_sag_tik akışının erken döndüğünü,
+        # tk_popup çağrılmadığını doğrulayalım.
+        acilan = []
+        eski_popup = self.app._kat_menusu.tk_popup
+        self.app._kat_menusu.tk_popup = lambda *a, **kw: acilan.append(a)
+
+        # Market'e sağ tıkla — koordinatı gerçekten öğeye denk gelen bir
+        # olay üretmek için identify_row'u yamayalım
+        eski_identify = self.app.kat_liste.identify_row
+        self.app.kat_liste.identify_row = lambda y: "Market"
+        try:
+            class Olay:
+                x_root = y_root = 100
+                y = 10
+            # Market seçili değilken: menü açılmamalı, seçim ise değişmeli
+            self.app.kat_liste.selection_remove(*self.app.kat_liste.selection())
+            self.app._kat_sag_tik(Olay)
+            self.assertEqual(acilan, [], "seçili olmayan öğede menü açılmamalı")
+            self.assertEqual(self.app.kat_liste.selection(), ("Market",))
+            # Şimdi seçili: menü AÇILMALI
+            self.app._kat_sag_tik(Olay)
+            self.assertEqual(len(acilan), 1, "seçili öğede menü açılmalı")
+        finally:
+            self.app.kat_liste.identify_row = eski_identify
+            self.app._kat_menusu.tk_popup = eski_popup
+
     def test_diger_sekmeler_cizilir(self):
         self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")
         self.app.yil_ozet_ciz()     # hata fırlatmamalı

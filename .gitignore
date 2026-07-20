@@ -1,0 +1,17 @@
+# PyInstaller / Inno Setup çıktıları
+build/
+dist/
+dist_setup/
+*.exe
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Yerel veri (uygulama %APPDATA%\Cuzdan altında çalışır; buraya sızarsa gitmesin)
+*.db
+yedekler/

@@ -1,0 +1,2013 @@
+# -*- coding: utf-8 -*-
+"""Cüzdan — Basit Gelir/Gider Takip Programı"""
+
+import os
+import sys
+import glob
+import bisect
+import shutil
+import sqlite3
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk, messagebox, filedialog
+from datetime import date, datetime
+
+# ---------------------------------------------------------------- Temalar
+# Modern, minimalist pastel/flat palet — eski parlak/canlı mavi-pembe tonları
+# yumuşatılmış, gri tonları daha nötr hale getirilmiştir.
+TEMALAR = {
+    "koyu": dict(BG="#1e1e2a", PANEL="#1a1a24", SURFACE="#292937", SURF2="#3c3c4c",
+                 FG="#cfd3ea", MUTED="#9497ab", GREEN="#9ed6ae", RED="#e3a0b5",
+                 BLUE="#8fa8ec", YELLOW="#e8d9a8", BTN_FG="#15151d", ZEBRA="#222230",
+                 SECIM="#333a5c"),
+    "acik": dict(BG="#fafafa", PANEL="#f1f2f5", SURFACE="#ffffff", SURF2="#e3e5ea",
+                 FG="#33363d", MUTED="#767b87", GREEN="#3fa373", RED="#d97a93",
+                 BLUE="#5b7fd9", YELLOW="#d3a44e", BTN_FG="#ffffff", ZEBRA="#f5f6f8",
+                 SECIM="#dbe5fa"),
+}
+
+
+def tema_uygula(ad):
+    """Seçilen temanın renklerini modül genelindeki adlara yükler."""
+    globals().update(TEMALAR["acik" if ad == "acik" else "koyu"])
+
+
+tema_uygula("koyu")
+
+FONT      = ("Segoe UI", 10)
+FONT_B    = ("Segoe UI", 10, "bold")
+FONT_BIG  = ("Segoe UI", 16, "bold")
+FONT_HEAD = ("Segoe UI", 12, "bold")
+
+AYLAR = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+         "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
+
+GELIR_KAT = ["Maaş", "Ek Gelir", "Prim", "İkramiye", "Serbest Meslek",
+             "Yatırım", "Faiz", "Temettü", "Kira Geliri", "Emekli Maaşı",
+             "Burs", "Hediye", "İade", "Satış", "Diğer"]
+GIDER_KAT = ["Market", "Kira", "Fatura", "Ulaşım", "Sağlık",
+             "Eğlence", "Giyim", "Eğitim", "Diğer"]
+
+# Varsayılan kategori listesi her güncellendiğinde bu sayı artırılır; mevcut
+# kullanıcıların veritabanına yeni varsayılanlar bir kez eklenir.
+VARSAYILAN_KAT_SURUM = 2
+
+# Türkçe klavye (cp1254) baytlarının Windows sistem kod sayfası (cp1252) ile
+# yanlış yorumlanması sonucu bozulan karakterler: þ→ş ð→ğ ý→ı (ve büyükleri)
+TR_BOZUK_TABLO = str.maketrans("þÞðÐýÝ", "şŞğĞıİ")
+
+# Excel benzeri ızgara sütunları: (alan, başlık, minsize, weight)
+IZGARA_KOLONLAR = [
+    ("tarih",    "Tarih",     95, 0),
+    ("tur",      "Tür",       80, 0),
+    ("kategori", "Kategori", 120, 0),
+    ("aciklama", "Açıklama", 200, 1),
+    ("tutar",    "Tutar",    110, 0),
+]
+
+
+def veri_klasoru():
+    base = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Cuzdan")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def veri_yolu():
+    return os.path.join(veri_klasoru(), "cuzdan.db")
+
+
+def yedek_klasoru():
+    klasor = os.path.join(veri_klasoru(), "yedekler")
+    os.makedirs(klasor, exist_ok=True)
+    return klasor
+
+
+def kaynak(dosya):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, dosya)
+
+
+def tr_kucuk(s):
+    """Türkçe kurallarına göre küçültür (I→ı, İ→i). SQLite'ın LIKE'ı yalnızca
+    ASCII harfleri katladığı için arama bu işlevle iki tarafa da uygulanır."""
+    if s is None:
+        return None
+    return s.replace("I", "ı").replace("İ", "i").lower()
+
+
+def para(n):
+    s = f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return s + " ₺"
+
+
+def _yuvarlak_nokta(x1, y1, x2, y2, r):
+    """Yuvarlak köşeli dikdörtgen için create_polygon(..., smooth=True)
+    noktaları — Tkinter canvas'ta köşeleri yuvarlatmanın standart yöntemi."""
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
+class YuvarlakButon(tk.Canvas):
+    """Apple tarzı yuvarlak köşeli tıklanabilir düğme. tk.Button'un bg/fg/
+    activebackground/activeforeground/text/command özelliklerini .config()
+    üzerinden aynı isimlerle destekler, böylece mevcut çağıran kodda
+    (örn. _dugme_boya) değişiklik gerekmez."""
+
+    def __init__(self, parent, text="", command=None, bg="#000000", fg="#ffffff",
+                 activebackground=None, activeforeground=None, font=None,
+                 radius=8, padx=14, pady=7, cursor="hand2", border=None):
+        super().__init__(parent, highlightthickness=0, bd=0, bg=parent.cget("bg"))
+        self._komut = command
+        self._radius = radius
+        self._metin = text
+        self._font = font or FONT_B
+        self._padx, self._pady = padx, pady
+        self._border = border
+        self._renk = dict(bg=bg, fg=fg, aktif_bg=activebackground or bg,
+                          aktif_fg=activeforeground or fg)
+        self._hover = False
+        self.configure(cursor=cursor)
+        self.bind("<Configure>", lambda e: self._ciz())
+        self.bind("<Enter>", lambda e: self._hover_ayarla(True))
+        self.bind("<Leave>", lambda e: self._hover_ayarla(False))
+        self.bind("<Button-1>", lambda e: self._tikla())
+        self._olcu_ayarla()
+
+    def _olcu_ayarla(self):
+        fnt = tkfont.Font(font=self._font)
+        w = fnt.measure(self._metin) + 2 * self._padx
+        h = fnt.metrics("linespace") + 2 * self._pady
+        self.configure(width=w, height=h)
+
+    def _ciz(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 2 or h < 2:
+            return
+        renk = self._renk["aktif_bg"] if self._hover else self._renk["bg"]
+        fg = self._renk["aktif_fg"] if self._hover else self._renk["fg"]
+        noktalar = _yuvarlak_nokta(1, 1, w - 1, h - 1, self._radius)
+        self.create_polygon(noktalar, smooth=True, fill=renk,
+                            outline=self._border or renk, width=1)
+        self.create_text(w / 2, h / 2, text=self._metin, fill=fg, font=self._font)
+
+    def _hover_ayarla(self, durum):
+        self._hover = durum
+        self._ciz()
+
+    def _tikla(self):
+        if self._komut:
+            self._komut()
+
+    def config(self, **kw):
+        eslesme = {"bg": "bg", "fg": "fg", "activebackground": "aktif_bg",
+                  "activeforeground": "aktif_fg"}
+        yeniden_olculendir = False
+        for anahtar in list(kw):
+            if anahtar in eslesme:
+                self._renk[eslesme[anahtar]] = kw.pop(anahtar)
+            elif anahtar == "text":
+                self._metin = kw.pop(anahtar)
+                yeniden_olculendir = True
+            elif anahtar == "command":
+                self._komut = kw.pop(anahtar)
+            elif anahtar == "state":
+                kw.pop(anahtar)  # disabled durumu şimdilik desteklenmiyor
+        if kw:
+            super().config(**kw)
+        if yeniden_olculendir:
+            self._olcu_ayarla()
+        self._ciz()
+    configure = config
+
+    def cget(self, key):
+        eslesme = {"bg": "bg", "fg": "fg", "activebackground": "aktif_bg",
+                  "activeforeground": "aktif_fg"}
+        if key in eslesme:
+            return self._renk[eslesme[key]]
+        if key == "text":
+            return self._metin
+        return super().cget(key)
+
+    def __getitem__(self, key):
+        return self.cget(key)
+
+
+class YuvarlakPanel(tk.Canvas):
+    """Yuvarlak köşeli zemin paneli. `.ic` özniteliği panelle aynı renkteki
+    iç çerçevedir — asıl içerik oraya eklenir. `.ic`, panel köşelerinin
+    her zaman görünür kalması için kenarlardan `radius` kadar içeri
+    yerleştirilir (Canvas'a gömülü pencereler her zaman çizilen şekillerin
+    ÜSTÜNDE göründüğünden, köşeleri örtmemesi için bu içe boşluk şart)."""
+
+    def __init__(self, parent, bg, radius=10):
+        super().__init__(parent, highlightthickness=0, bd=0, bg=parent.cget("bg"))
+        self._panel_bg = bg
+        self._radius = radius
+        self.ic = tk.Frame(self, bg=bg)
+        self._ic_win = self.create_window(0, 0, window=self.ic, anchor="nw")
+        self.bind("<Configure>", self._yeniden_ciz)
+
+    def _yeniden_ciz(self, event=None):
+        self.delete("zemin")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 2 or h < 2:
+            return
+        noktalar = _yuvarlak_nokta(0, 0, w, h, self._radius)
+        self.create_polygon(noktalar, smooth=True, fill=self._panel_bg,
+                            outline="", tags="zemin")
+        self.tag_lower("zemin")
+        m = self._radius
+        self.coords(self._ic_win, m, m)
+        self.itemconfigure(self._ic_win, width=max(1, w - 2 * m),
+                           height=max(1, h - 2 * m))
+
+
+class Cuzdan(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Cüzdan — Gelir Gider Takibi")
+        self.geometry("1265x700")  # varsayılan genişlik %10 artırıldı (1150 -> 1265)
+        self.minsize(980, 600)
+        try:
+            self.iconbitmap(kaynak("cuzdan.ico"))
+        except Exception:
+            pass
+
+        self.db = self._db_ac()
+        self._semayi_kur()
+        self._yedek_al()
+        self._kolon_genislikleri = self._kolon_genislikleri_yukle()
+        self._resize_kolon = None
+        self._geri_al_yigini = []    # Ctrl+Z: her öğe bir işlem grubu (liste)
+        self._geri_al_grup = None    # açık grup varsa işlemler buraya toplanır
+
+        satir = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='tema'").fetchone()
+        self.tema = satir[0] if satir else "koyu"
+        tema_uygula(self.tema)
+        self.configure(bg=BG)
+
+        # Türkçe karakter düzeltmesi: bu etikete sahip tüm giriş kutularında
+        # tuş basımları önce _tr_tus'tan geçer
+        self.bind_class("TRDuzelt", "<KeyPress>", self._tr_tus)
+        self.protocol("WM_DELETE_WINDOW", self._kapat)
+        self._stil()
+        self._arayuz()
+        self.yenile()
+
+    def _kapat(self):
+        """Pencere kapanırken açık hücre düzenlemesini tamamlar ve veritabanını
+        düzgünce kapatır (önceden bekleyen düzenleme kaydedilmeden gidiyordu)."""
+        try:
+            self._editoru_bitir()
+        except Exception:
+            pass
+        try:
+            self.db.commit()
+            self.db.close()
+        except Exception:
+            pass
+        self.destroy()
+
+    # ------------------------------------------------------------ Veritabanı
+    @staticmethod
+    def _db_ac():
+        """Veritabanını açar ve SQL'den çağrılabilen Türkçe küçültme işlevini
+        kaydeder. Geri yükleme sonrası yeniden bağlanırken de kullanılır."""
+        db = sqlite3.connect(veri_yolu())
+        db.create_function("trkucuk", 1, tr_kucuk)
+        return db
+
+    def _semayi_kur(self):
+        self.db.execute("""CREATE TABLE IF NOT EXISTS kayitlar (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tarih TEXT NOT NULL,
+            tur TEXT NOT NULL,
+            kategori TEXT NOT NULL,
+            aciklama TEXT DEFAULT '',
+            tutar REAL NOT NULL)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS ayarlar (
+            anahtar TEXT PRIMARY KEY,
+            deger TEXT)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS kategoriler (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tur TEXT NOT NULL,
+            ad TEXT NOT NULL,
+            UNIQUE(tur, ad))""")
+
+        surum_r = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='kategori_surum'").fetchone()
+        surum = int(surum_r[0]) if surum_r else 0
+        bos = self.db.execute("SELECT COUNT(*) FROM kategoriler").fetchone()[0] == 0
+        # İlk kurulumda tüm varsayılanları, sonraki güncellemelerde yalnızca yeni
+        # eklenen varsayılanları (INSERT OR IGNORE) yükle. Kullanıcının sildiği
+        # kategoriler geri gelmez çünkü sürüm bir kez yükseltilir.
+        if bos or surum < VARSAYILAN_KAT_SURUM:
+            for ad in GELIR_KAT:
+                self.db.execute("INSERT OR IGNORE INTO kategoriler (tur, ad) "
+                                "VALUES ('Gelir', ?)", (ad,))
+            for ad in GIDER_KAT:
+                self.db.execute("INSERT OR IGNORE INTO kategoriler (tur, ad) "
+                                "VALUES ('Gider', ?)", (ad,))
+            self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                            "VALUES ('kategori_surum', ?)", (str(VARSAYILAN_KAT_SURUM),))
+
+        # Daha önce bozuk kod sayfasıyla kaydedilmiş Türkçe metinleri onar
+        for kid, kat, acik in self.db.execute(
+                "SELECT id, kategori, aciklama FROM kayitlar").fetchall():
+            y_kat, y_acik = self._turkce_duzelt(kat), self._turkce_duzelt(acik or "")
+            if (y_kat, y_acik) != (kat, acik or ""):
+                self.db.execute("UPDATE kayitlar SET kategori=?, aciklama=? "
+                                "WHERE id=?", (y_kat, y_acik, kid))
+        for kid, ad in self.db.execute("SELECT id, ad FROM kategoriler").fetchall():
+            y_ad = self._turkce_duzelt(ad)
+            if y_ad != ad:
+                try:
+                    self.db.execute("UPDATE kategoriler SET ad=? WHERE id=?",
+                                    (y_ad, kid))
+                except sqlite3.IntegrityError:
+                    self.db.execute("DELETE FROM kategoriler WHERE id=?", (kid,))
+
+        # Yazım hatalı/mükerrer kategori adlarını doğrusuyla birleştir
+        # (örn. "Ulasim" -> "Ulaşım"); mevcut kayıtlar da güncel ada taşınır
+        for yanlis, dogru in {"Ulasim": "Ulaşım"}.items():
+            self.db.execute("UPDATE kayitlar SET kategori=? WHERE kategori=?",
+                            (dogru, yanlis))
+            for (tur,) in self.db.execute(
+                    "SELECT tur FROM kategoriler WHERE ad=?", (yanlis,)).fetchall():
+                self.db.execute("INSERT OR IGNORE INTO kategoriler (tur, ad) "
+                                "VALUES (?, ?)", (tur, dogru))
+            self.db.execute("DELETE FROM kategoriler WHERE ad=?", (yanlis,))
+        self.db.commit()
+
+    @staticmethod
+    def _turkce_duzelt(s):
+        """Kod sayfası uyuşmazlığıyla bozulmuş Türkçe karakterleri düzeltir
+        (þ→ş, ð→ğ, ý→ı). Karakter karakter çalışır; doğru metinlere dokunmaz."""
+        return s.translate(TR_BOZUK_TABLO)
+
+    def _tr_tus(self, event):
+        """Bozuk gelen Türkçe karakteri daha tuşa basılırken düzeltir; böylece
+        kullanıcı yazarken de doğru harfi görür."""
+        if not event.char:
+            return None
+        duz = event.char.translate(TR_BOZUK_TABLO)
+        if duz == event.char:
+            return None  # bozuk karakter değil, normal akışa bırak
+        w = event.widget
+        try:
+            if w.selection_present():
+                w.delete("sel.first", "sel.last")
+            w.insert("insert", duz)
+        except (AttributeError, tk.TclError):
+            return None
+        return "break"  # varsayılan (bozuk) ekleme yapılmasın
+
+    def _tr_bagla(self, w):
+        """Widget'a tuş-düzeltme etiketini en öne ekler."""
+        w.bindtags(("TRDuzelt",) + w.bindtags())
+        return w
+
+    def _yedek_al(self):
+        """Program açılışında veritabanının tarih damgalı yedeğini alır,
+        son 10 yedeği saklar. Başarısız olsa bile program çalışmaya devam eder."""
+        try:
+            damga = datetime.now().strftime("%Y%m%d_%H%M%S")
+            hedef = os.path.join(yedek_klasoru(), f"cuzdan_{damga}.db")
+            dest = sqlite3.connect(hedef)
+            with dest:
+                self.db.backup(dest)
+            dest.close()
+            yedekler = sorted(glob.glob(os.path.join(yedek_klasoru(), "cuzdan_*.db")))
+            for eski in yedekler[:-10]:
+                os.remove(eski)
+        except Exception:
+            pass
+
+    def _kategorileri_getir(self, tur):
+        return [r[0] for r in self.db.execute(
+            "SELECT ad FROM kategoriler WHERE tur=? ORDER BY ad", (tur,))]
+
+    # ------------------------------------------------------------ Sütun genişlikleri
+    def _kolon_genislikleri_yukle(self):
+        varsayilan = {i: ms for i, (_, _, ms, _) in enumerate(IZGARA_KOLONLAR, start=1)}
+        satir = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='kolon_genislikleri'").fetchone()
+        if not satir or not satir[0]:
+            return varsayilan
+        try:
+            degerler = [int(x) for x in satir[0].split(",")]
+            if len(degerler) != len(IZGARA_KOLONLAR):
+                return varsayilan
+            return {i: max(30, w) for i, w in enumerate(degerler, start=1)}
+        except ValueError:
+            return varsayilan
+
+    def _kolon_genislikleri_kaydet(self):
+        deger = ",".join(str(self._kolon_genislikleri[i])
+                         for i in range(1, len(IZGARA_KOLONLAR) + 1))
+        self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                        "VALUES ('kolon_genislikleri', ?)", (deger,))
+        self.db.commit()
+
+    # ------------------------------------------------------------ Stil
+    def _stil(self):
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        st.configure(".", background=BG, foreground=FG, font=FONT)
+        st.configure("Treeview", background=PANEL, foreground=FG,
+                     fieldbackground=PANEL, rowheight=30, borderwidth=0, font=FONT)
+        st.configure("Treeview.Heading", background=SURFACE, foreground=FG,
+                     font=FONT_B, relief="flat", padding=6)
+        st.map("Treeview.Heading", background=[("active", SURF2)])
+        st.map("Treeview", background=[("selected", BLUE)],
+               foreground=[("selected", BTN_FG)])
+        st.configure("TCombobox", fieldbackground=SURFACE, background=SURFACE,
+                     foreground=FG, arrowcolor=FG, borderwidth=1,
+                     bordercolor=SURF2, lightcolor=SURFACE, darkcolor=SURFACE,
+                     padding=4)
+        st.map("TCombobox", fieldbackground=[("readonly", SURFACE)],
+               foreground=[("readonly", FG)])
+        st.configure("TNotebook", background=BG, borderwidth=0)
+        st.configure("TNotebook.Tab", background=PANEL, foreground=MUTED,
+                     padding=(18, 8), font=FONT_B, borderwidth=0)
+        st.map("TNotebook.Tab", background=[("selected", SURFACE), ("active", SURF2)],
+               foreground=[("selected", FG), ("active", FG)])
+        # Sekme seçilince odak çerçevesiyle küçülmesin diye "focus" katmanını kaldırıyoruz
+        st.layout("TNotebook.Tab", [
+            ("Notebook.tab", {"sticky": "nswe", "children": [
+                ("Notebook.padding", {"sticky": "nswe", "children": [
+                    ("Notebook.label", {"sticky": ""})
+                ]})
+            ]})
+        ])
+        # Kategori listesi: satır başına ekstra dikey boşluk için özel rowheight
+        st.configure("Kategori.Treeview", background=SURFACE, foreground=FG,
+                     fieldbackground=SURFACE, rowheight=34, borderwidth=0, font=FONT)
+        st.map("Kategori.Treeview", background=[("selected", BLUE)],
+               foreground=[("selected", BTN_FG)])
+        # Modern, ince, ok düğmesiz kaydırma çubuğu (tüm ttk.Scrollbar'lar için)
+        st.configure("Vertical.TScrollbar", background=SURF2, troughcolor=BG,
+                     bordercolor=BG, arrowcolor=BG, arrowsize=0, borderwidth=0,
+                     relief="flat", width=10)
+        st.map("Vertical.TScrollbar", background=[("active", MUTED)])
+        self.option_add("*TCombobox*Listbox*Background", SURFACE)
+        self.option_add("*TCombobox*Listbox*Foreground", FG)
+        self.option_add("*TCombobox*Listbox*selectBackground", BLUE)
+        self.option_add("*TCombobox*Listbox*selectForeground", BTN_FG)
+        self.option_add("*TCombobox*Listbox*Font", FONT)
+
+    def _entry(self, parent, **kw):
+        # width=1: hücre içi düzenleyicilerin "doğal" (istenen) genişliği küçük
+        # kalsın diye — yoksa Entry'nin varsayılan 20 karakterlik isteği dar
+        # sütunları geçici olarak genişletip editör kapanınca eski haline
+        # dönmesine (titreşim) yol açıyordu. sticky="nsew" zaten hücreyi dolduruyor.
+        kw.setdefault("width", 1)
+        e = tk.Entry(parent, bg=SURFACE, fg=FG, insertbackground=FG,
+                     relief="flat", font=FONT, highlightthickness=1,
+                     highlightbackground=SURF2, highlightcolor=BLUE, **kw)
+        return self._tr_bagla(e)
+
+    def _btn(self, parent, text, cmd, renk=None, fg_renk=None):
+        kenar = SURF2 if renk == SURFACE else None  # nötr düğmeler ince kenarlıkla ayrılsın
+        return YuvarlakButon(parent, text=text, command=cmd,
+                            bg=renk or BLUE, fg=fg_renk or BTN_FG,
+                            activebackground=SURF2, activeforeground=FG,
+                            font=FONT_B, padx=14, pady=7, border=kenar)
+
+    # ------------------------------------------------------------ Arayüz
+    def _arayuz(self):
+        # ---- Sol panel: logo, kategori yönetimi, yedek ve tema
+        sol = tk.Frame(self, bg=PANEL, width=270)
+        sol.pack(side="left", fill="y")
+        sol.pack_propagate(False)
+
+        tk.Label(sol, text="💰 Cüzdan", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 18, "bold")).pack(pady=(20, 2))
+        tk.Label(sol, text="Gelir Gider Takibi", bg=PANEL, fg=MUTED,
+                 font=FONT).pack(pady=(0, 14))
+
+        # Alt düğmeler (tema + geri yükle) önce yerleşsin ki kategori paneli
+        # ortada kalan alanı doldursun
+        tema_metni = ("☀  Açık Temaya Geç" if self.tema == "koyu"
+                      else "🌙  Koyu Temaya Geç")
+        self._btn(sol, tema_metni, self._tema_degistir,
+                  SURFACE, FG).pack(side="bottom", fill="x", padx=16, pady=(10, 16))
+        self._btn(sol, "⟲  Yedekten Geri Yükle", self._geri_yukle,
+                  SURFACE, FG).pack(side="bottom", fill="x", padx=16, pady=(10, 10))
+
+        # -- Kategori yönetimi
+        self.kat_tur = "Gider"
+        tk.Label(sol, text="Kategoriler", bg=PANEL, fg=FG, font=FONT_B,
+                 anchor="w").pack(fill="x", padx=16, pady=(4, 4))
+
+        tur_f = tk.Frame(sol, bg=PANEL)
+        tur_f.pack(fill="x", padx=16)
+        self.b_kat_gelir = YuvarlakButon(tur_f, text="Gelir", font=FONT_B, pady=4,
+                                        bg=SURFACE, fg=MUTED, border=SURF2,
+                                        command=lambda: self._kat_tur_sec("Gelir"))
+        self.b_kat_gider = YuvarlakButon(tur_f, text="Gider", font=FONT_B, pady=4,
+                                        bg=SURFACE, fg=MUTED, border=SURF2,
+                                        command=lambda: self._kat_tur_sec("Gider"))
+        self.b_kat_gelir.pack(side="left", expand=True, fill="x", padx=(0, 2))
+        self.b_kat_gider.pack(side="left", expand=True, fill="x", padx=(2, 0))
+
+        liste_panel = YuvarlakPanel(sol, bg=SURFACE, radius=8)
+        liste_panel.pack(fill="both", expand=True, padx=16, pady=(6, 0))
+        # Kategori listesi: satır başına dikey boşluğu ttk stiliyle (rowheight)
+        # denetleyebilmek için tk.Listbox yerine tek sütunlu bir Treeview kullanılır
+        self.kat_liste = ttk.Treeview(liste_panel.ic, show="tree", selectmode="browse",
+                                      style="Kategori.Treeview")
+        # Izgaradaki gibi şeritli satırlar — uzun kategori listesinde satır takibi kolaylaşsın
+        self.kat_liste.tag_configure("tek", background=SURFACE, foreground=FG)
+        self.kat_liste.tag_configure("cift", background=ZEBRA, foreground=FG)
+        kat_sb = ttk.Scrollbar(liste_panel.ic, orient="vertical", command=self.kat_liste.yview)
+        self.kat_liste.configure(yscrollcommand=kat_sb.set)
+        self.kat_liste.pack(side="left", fill="both", expand=True)
+        kat_sb.pack(side="right", fill="y")
+
+        ekle_f = tk.Frame(sol, bg=PANEL)
+        ekle_f.pack(fill="x", padx=16, pady=(6, 0))
+        self.e_kat = self._entry(ekle_f)
+        self.e_kat.pack(side="left", fill="x", expand=True, ipady=3)
+        self.e_kat.bind("<Return>", lambda e: self._kat_ekle())
+        YuvarlakButon(ekle_f, text="＋", command=self._kat_ekle, bg=GREEN, fg=BTN_FG,
+                     font=FONT_B, padx=10, pady=4).pack(side="left", padx=(4, 0))
+        self._btn(sol, "🗑 Seçili Kategoriyi Sil", self._kat_sil, SURFACE, FG
+                  ).pack(fill="x", padx=16, pady=(8, 10))
+
+        self._kat_tur_sec("Gider")
+
+        # ---- Sağ taraf
+        sag = tk.Frame(self, bg=BG)
+        sag.pack(side="left", fill="both", expand=True, padx=16, pady=14)
+
+        # Özet kartları
+        kartlar = tk.Frame(sag, bg=BG)
+        kartlar.pack(fill="x", pady=(0, 12))
+        self.l_gelir = self._kart(kartlar, "Toplam Gelir", GREEN)
+        self.l_gider = self._kart(kartlar, "Toplam Gider", RED)
+        self.l_bakiye = self._kart(kartlar, "Bakiye", BLUE)
+
+        # Sekmeler (ay sekmeleriyle aynı düz düğme tarzı; ttk.Notebook kullanılmıyor)
+        ust_bar = tk.Frame(sag, bg=BG)
+        ust_bar.pack(fill="x")
+        sekme_konteyner = tk.Frame(sag, bg=BG)
+        sekme_konteyner.pack(fill="both", expand=True)
+        sekme_konteyner.rowconfigure(0, weight=1)
+        sekme_konteyner.columnconfigure(0, weight=1)
+
+        tab_kayit = tk.Frame(sekme_konteyner, bg=BG)
+        tab_yil = tk.Frame(sekme_konteyner, bg=BG)
+        tab_grafik = tk.Frame(sekme_konteyner, bg=BG)
+        for f in (tab_kayit, tab_yil, tab_grafik):
+            f.grid(row=0, column=0, sticky="nsew")
+        self._tab_yil, self._tab_grafik = tab_yil, tab_grafik
+
+        self.ust_sekmeleri = {}
+        for etiket, cerceve in (("Kayıtlar", tab_kayit), ("Yıllık Özet", tab_yil),
+                                ("Grafik", tab_grafik)):
+            b = self._sekme_dugmesi(ust_bar, etiket, lambda c=cerceve: self._ust_sekme_sec(c))
+            b.pack(side="left")
+            self.ust_sekmeleri[cerceve] = b
+        self._ust_sekme_sec(tab_kayit)
+
+        # -- Yıl / Ay sekmeleri (düz düğmelerle; ttk.Notebook'un küçülme/gecikme
+        # sorunlarından kaçınmak için)
+        self.yil_sirasi = []
+        self.yil_dugmeleri = {}
+        self.ay_dugmeleri = {}
+        bugun = date.today()
+        self.secili_yil = bugun.year
+        self.secili_ay = bugun.month
+
+        self.yil_bar = tk.Frame(tab_kayit, bg=BG)
+        self.yil_bar.pack(fill="x", pady=(10, 0))
+        self.ay_bar = tk.Frame(tab_kayit, bg=BG)
+        self.ay_bar.pack(fill="x")
+
+        self._arti_dugmesi_olustur()
+        yillar_db = {int(r[0][:4]) for r in self.db.execute(
+            "SELECT DISTINCT substr(tarih, 1, 4) FROM kayitlar")}
+        for y in sorted(yillar_db | self._ekstra_yillari_yukle() | {bugun.year}):
+            self._yil_dugmesi_ekle(y)
+
+        for i, ay_adi in enumerate(AYLAR, start=1):
+            b = self._sekme_dugmesi(self.ay_bar, ay_adi, lambda a=i: self._ay_sec(a))
+            b.pack(side="left")
+            self.ay_dugmeleri[i] = b
+
+        self._sekmeleri_boya()
+
+        # -- Filtre çubuğu
+        filtre = tk.Frame(tab_kayit, bg=BG)
+        filtre.pack(fill="x", pady=(10, 8))
+
+        tk.Label(filtre, text="Tür:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self.f_tur = ttk.Combobox(filtre, state="readonly", width=8, font=FONT,
+                                  values=["Tümü", "Gelir", "Gider"])
+        self.f_tur.set("Tümü")
+        self.f_tur.pack(side="left", padx=(4, 12))
+
+        tk.Label(filtre, text="Kategori:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self.f_kategori = ttk.Combobox(filtre, state="readonly", width=12, font=FONT)
+        self.f_kategori.pack(side="left", padx=(4, 12))
+
+        tk.Label(filtre, text="Ara:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self.f_ara = self._entry(filtre, width=16)
+        self.f_ara.pack(side="left", padx=4, ipady=3)
+
+        for w in (self.f_tur, self.f_kategori):
+            w.bind("<<ComboboxSelected>>", lambda e: self.listele())
+        self.f_ara.bind("<KeyRelease>", lambda e: self.listele())
+
+        self._btn(filtre, "🗑 Sil", self.sil, RED).pack(side="right", padx=(6, 0))
+        self._btn(filtre, "📊 Excel'e Aktar", self.excel_aktar,
+                  SURFACE, FG).pack(side="right")
+
+        # -- Excel benzeri ızgara: gerçek hücre çizgileri (izgara zemini çizgi
+        # rengindedir, hücreler 1px boşlukla yerleşince aralarında çizgi oluşur)
+        izg_dis = YuvarlakPanel(tab_kayit, bg=SURF2, radius=8)
+        izg_dis.pack(fill="both", expand=True)
+
+        # Bakiye çubuğu kaydırma alanının DIŞINDA, en altta sabit durur —
+        # yukarı/aşağı kaydırma onu etkilemez
+        self.bakiye_bar = tk.Frame(izg_dis.ic, bg=SURF2)
+        self.bakiye_bar.pack(side="bottom", fill="x")
+        self.bakiye_hucre = {}       # sütun -> Label (sabit Bakiye satırı)
+
+        izg_sb = ttk.Scrollbar(izg_dis.ic, orient="vertical")
+        izg_sb.pack(side="right", fill="y")
+        # bakiye_bar tüm genişliği kaplar ama kaydırma çubuğu izg_canvas'ın
+        # genişliğinden düşer; 6. (boş) sütun bu farkı emerek sütunların
+        # yukarıdaki ızgarayla piksel piksel hizalı kalmasını sağlar
+        izg_sb.bind("<Configure>", lambda e: self.bakiye_bar.grid_columnconfigure(
+            6, minsize=e.width))
+        self.bakiye_bar.grid_columnconfigure(6, minsize=10, weight=0)
+        self.izg_canvas = tk.Canvas(izg_dis.ic, bg=BG, highlightthickness=0,
+                                    yscrollcommand=izg_sb.set)
+        izg_sb.configure(command=self.izg_canvas.yview)
+        self.izg_canvas.pack(side="left", fill="both", expand=True)
+        self.izgara = tk.Frame(self.izg_canvas, bg=SURF2)
+        self._izg_win = self.izg_canvas.create_window((0, 0), window=self.izgara,
+                                                      anchor="nw")
+        self.izgara.bind("<Configure>", lambda e: self.izg_canvas.configure(
+            scrollregion=self.izg_canvas.bbox("all")))
+        self.izg_canvas.bind("<Configure>", lambda e: self.izg_canvas.itemconfigure(
+            self._izg_win, width=e.width))
+        # Tekerlek bağı kalıcı olarak bir kez kurulur; hangi widget'ın üzerinde
+        # olduğumuza işleyicinin kendisi karar verir. Önceki Enter/Leave +
+        # unbind_all yaklaşımı uygulama genelindeki TÜM tekerlek bağlarını
+        # siliyordu.
+        self.bind_all("<MouseWheel>", self._izg_tekerlek)
+        self.izgara.grid_columnconfigure(0, minsize=40, weight=0)
+        self.bakiye_bar.grid_columnconfigure(0, minsize=40, weight=0)
+        for i, (_, _, _, wt) in enumerate(IZGARA_KOLONLAR, start=1):
+            self.izgara.grid_columnconfigure(i, minsize=self._kolon_genislikleri[i], weight=wt)
+            self.bakiye_bar.grid_columnconfigure(i, minsize=self._kolon_genislikleri[i], weight=wt)
+
+        self._aktif_ed = None        # açık hücre düzenleyicisi
+        self._aktif_hucre = None     # (satır, sütun) — seçili (aktif) hücre
+        self._secim_kipi = "hucre"   # "hucre" | "satir" | "sutun"
+        self._vurgulu_hucreler = set()  # o an boyalı hücreler (hızlı temizleme için)
+        self.hucre = {}              # (r, c) -> Label
+        self.satir_dbid = {}         # veri satırı r -> veritabanı id (yoksa None)
+        self.satir_tur = {}          # veri satırı r -> "Gelir"/"Gider"/None
+        self._veri_satir_sirasi = [] # veri satırlarının görsel sırası
+        self._secili_satir = None    # silme için seçili satır
+        self._secili_sutun = None    # başlığı vurgulanan sütun
+        self._sonraki_r = 2
+
+        # Izgara klavye odağını alabilsin; tuşlar SADECE bu canvas'a bağlanır ki
+        # üstteki arama kutusu ve filtre combobox'ları etkilenmesin
+        self.izg_canvas.configure(takefocus=1)
+        self.izg_canvas.bind("<Key>", self._izgara_tus)
+        self.izg_canvas.bind("<Control-c>", self._hucre_kopyala)
+        self.izg_canvas.bind("<Control-C>", self._hucre_kopyala)
+        self.izg_canvas.bind("<Control-v>", self._hucre_yapistir)
+        self.izg_canvas.bind("<Control-V>", self._hucre_yapistir)
+        self.izg_canvas.bind("<Control-z>", self._geri_al)
+        self.izg_canvas.bind("<Control-Z>", self._geri_al)
+        self.izg_canvas.bind("<Button-1>", lambda e: self.izg_canvas.focus_set())
+
+        self._sag_tik_menu = tk.Menu(self, tearoff=0, bg=SURFACE, fg=FG,
+                                     activebackground=RED, activeforeground=BTN_FG,
+                                     font=FONT)
+        self._sag_tik_menu.add_command(label="🗑 Kaydı Sil",
+                                       command=lambda: self._kaydi_sil())
+
+        tk.Label(tab_kayit, text="İpucu: Excel gibi çalışır — ok tuşlarıyla gezinin, yazmaya "
+                 "başlayın ya da F2 / çift tıklama ile düzenleyin. Enter alt satıra, Tab yan "
+                 "hücreye geçer. Delete temizler, Ctrl+C/V kopyalar-yapıştırır, Ctrl+Z geri alır. "
+                 "Satır numarasına tıklayınca tüm satır, başlığa tıklayınca tüm sütun seçilir.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+                 wraplength=900).pack(anchor="w", pady=(6, 2))
+
+        # -- Yıllık Özet
+        yil_ust = tk.Frame(tab_yil, bg=BG)
+        yil_ust.pack(fill="x", pady=(12, 6))
+        YuvarlakButon(yil_ust, text="◀", command=lambda: self._yil_kaydir(-1),
+                     bg=SURFACE, fg=FG, font=FONT_B, padx=10, pady=6, border=SURF2
+                     ).pack(side="left", padx=(0, 6))
+        self.yil_ozet_baslik = tk.Label(yil_ust, text="", bg=BG, fg=FG, font=FONT_HEAD)
+        self.yil_ozet_baslik.pack(side="left")
+        YuvarlakButon(yil_ust, text="▶", command=lambda: self._yil_kaydir(1),
+                     bg=SURFACE, fg=FG, font=FONT_B, padx=10, pady=6, border=SURF2
+                     ).pack(side="left", padx=(6, 0))
+        self.yil_ozet_f = tk.Frame(tab_yil, bg=BG)
+        self.yil_ozet_f.pack(fill="both", expand=True, padx=4)
+
+        # -- Grafik
+        grafik_ust = tk.Frame(tab_grafik, bg=BG)
+        grafik_ust.pack(fill="x", pady=(10, 0))
+        tk.Label(grafik_ust, text="Aralık:", bg=BG, fg=MUTED,
+                 font=FONT_B).pack(side="left", padx=(6, 8))
+        self.grafik_aralik = 6
+        self.grafik_dugmeleri = {}
+        for etiket, ay in (("Son 3 Ay", 3), ("Son 6 Ay", 6),
+                           ("Son 1 Yıl", 12), ("Tümü", 999)):
+            b = YuvarlakButon(grafik_ust, text=etiket, font=FONT_B, padx=12, pady=4,
+                              bg=PANEL, fg=MUTED, activebackground=SURF2,
+                              activeforeground=FG, border=SURF2,
+                              command=lambda a=ay: self._grafik_aralik_sec(a))
+            b.pack(side="left", padx=(0, 6))
+            self.grafik_dugmeleri[ay] = b
+        self._grafik_dugme_boya()
+
+        self.grafik = tk.Canvas(tab_grafik, bg=BG, highlightthickness=0)
+        self.grafik.pack(fill="both", expand=True, padx=10, pady=10)
+        self.grafik.bind("<Configure>", lambda e: self.grafik_ciz())
+
+    def _kart(self, parent, baslik, renk):
+        radius = 10
+        k = YuvarlakPanel(parent, bg=PANEL, radius=radius)
+        k.pack(side="left", expand=True, fill="both", padx=(0, 10))
+        tk.Label(k.ic, text=baslik, bg=PANEL, fg=MUTED, font=FONT_B).pack(
+            anchor="w", padx=8, pady=(10, 0))
+        deger = tk.Label(k.ic, text="0,00 ₺", bg=PANEL, fg=renk, font=FONT_BIG)
+        deger.pack(anchor="w", padx=8, pady=(2, 10))
+        # Yükseklik, etiketlerin GERÇEK gerekli boyutundan hesaplanır (yazı tipi
+        # ölçümüyle tahmin etmek Tk'nin kendi iç dolgusunu hesaba katmıyordu ve
+        # büyük rakamların alt kısmının kesilmesine yol açıyordu)
+        k.ic.update_idletasks()
+        k.configure(height=2 * radius + k.ic.winfo_reqheight())
+        return deger
+
+    # ------------------------------------------------------------ Kategori Yönetimi
+    def _kat_tur_sec(self, tur):
+        self.kat_tur = tur
+        # Hover renkleri de ayarlanmalı (bkz. _dugme_boya): yalnızca bg/fg
+        # değiştirilince seçili düğme üzerine gelindiğinde kuruluştan kalma gri
+        # renge dönüyor, pasif düğme ise hiç hover geri bildirimi vermiyordu.
+        for b, renk in ((self.b_kat_gelir, GREEN), (self.b_kat_gider, RED)):
+            if (b is self.b_kat_gelir) == (tur == "Gelir"):
+                b.config(bg=renk, fg=BTN_FG,
+                         activebackground=renk, activeforeground=BTN_FG)
+            else:
+                b.config(bg=SURFACE, fg=MUTED,
+                         activebackground=SURF2, activeforeground=FG)
+        self._kat_listesini_yenile()
+
+    def _kat_listesini_yenile(self):
+        self.kat_liste.delete(*self.kat_liste.get_children())
+        for i, ad in enumerate(self._kategorileri_getir(self.kat_tur)):
+            self.kat_liste.insert("", "end", iid=ad, text=ad,
+                                  tags=("cift" if i % 2 else "tek",))
+
+    def _kat_ekle(self):
+        ad = self._turkce_duzelt(self.e_kat.get().strip())
+        if not ad:
+            return
+        self.db.execute("INSERT OR IGNORE INTO kategoriler (tur, ad) VALUES (?, ?)",
+                        (self.kat_tur, ad))
+        self.db.commit()
+        self.e_kat.delete(0, "end")
+        self._kat_listesini_yenile()
+
+    def _kat_sil(self):
+        sec = self.kat_liste.selection()
+        if not sec:
+            messagebox.showinfo("Seçim Yok", "Silmek için listeden bir kategori seçin.")
+            return
+        ad = sec[0]
+        if not messagebox.askyesno(
+                "Kategoriyi Sil",
+                f"'{ad}' kategorisi silinsin mi?\n"
+                "(Mevcut kayıtlar etkilenmez, yalnızca listeden kaldırılır.)"):
+            return
+        self.db.execute("DELETE FROM kategoriler WHERE tur=? AND ad=?",
+                        (self.kat_tur, ad))
+        self.db.commit()
+        self._kat_listesini_yenile()
+
+    # ------------------------------------------------------------ Yedekleme
+    def _geri_yukle(self):
+        dosya = filedialog.askopenfilename(
+            title="Yedek dosyası seçin", initialdir=yedek_klasoru(),
+            filetypes=[("Cüzdan Yedeği", "*.db")])
+        if not dosya:
+            return
+        # Geçerli bir Cüzdan veritabanı mı? Bozuk dosya kopyalandıktan sonra
+        # anlaşılırsa mevcut veri gitmiş, arayüz de yarım kalmış oluyordu.
+        try:
+            test = sqlite3.connect(dosya)
+            try:
+                test.execute("SELECT COUNT(*) FROM kayitlar").fetchone()
+            finally:
+                test.close()
+        except sqlite3.Error as hata:
+            messagebox.showerror(
+                "Geçersiz Yedek",
+                f"Seçilen dosya geçerli bir Cüzdan yedeği değil:\n{hata}")
+            return
+        if not messagebox.askyesno(
+                "Yedekten Geri Yükle",
+                "Mevcut tüm veriler seçili yedekle değiştirilecek.\n"
+                "Devam etmeden önce güvenlik yedeği alınacak. Devam edilsin mi?"):
+            return
+        self._yedek_al()  # mevcut durumu güvenceye al
+        self.db.close()
+        try:
+            shutil.copy(dosya, veri_yolu())
+        except Exception as hata:
+            self.db = self._db_ac()
+            messagebox.showerror("Geri Yüklenemedi", f"Dosya kopyalanamadı:\n{hata}")
+            return
+        self.db = self._db_ac()
+        self._semayi_kur()
+
+        # Ayarlar yedekten geldi: tema ve sütun genişlikleri de tazelenmeli
+        self._kolon_genislikleri = self._kolon_genislikleri_yukle()
+        satir = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='tema'").fetchone()
+        self.tema = satir[0] if satir else "koyu"
+        tema_uygula(self.tema)
+
+        for w in self.winfo_children():
+            w.destroy()
+        self.configure(bg=BG)
+        self._stil()
+        self._arayuz()
+        self.yenile()
+        messagebox.showinfo("Tamamlandı", "Veriler yedekten geri yüklendi.")
+
+    # ------------------------------------------------------------ Yıl/Ay Sekmeleri
+    def _sekme_dugmesi(self, parent, metin, komut):
+        return YuvarlakButon(parent, text=metin, command=komut, font=FONT_B,
+                            padx=14, pady=6, bg=PANEL, fg=MUTED,
+                            activebackground=SURF2, activeforeground=FG,
+                            border=SURF2)
+
+    def _dugme_boya(self, b, secili):
+        if secili:
+            b.config(bg=BLUE, fg=BTN_FG, activebackground=BLUE, activeforeground=BTN_FG)
+        else:
+            b.config(bg=PANEL, fg=MUTED, activebackground=SURF2, activeforeground=FG)
+
+    def _sekmeleri_boya(self):
+        for y, b in self.yil_dugmeleri.items():
+            self._dugme_boya(b, y == self.secili_yil)
+        for a, b in self.ay_dugmeleri.items():
+            self._dugme_boya(b, a == self.secili_ay)
+
+    def _ust_sekme_sec(self, cerceve):
+        cerceve.tkraise()
+        for c, b in self.ust_sekmeleri.items():
+            self._dugme_boya(b, c is cerceve)
+        # İlgili sekme açılırken içeriğini tazele (hücre düzenlemeleri sırasında
+        # bu ağır çizimleri sürekli yapmayıp yalnızca sekmeye geçince yeniliyoruz)
+        if cerceve is self._tab_yil:
+            self.yil_ozet_ciz()
+        elif cerceve is self._tab_grafik:
+            self.grafik_ciz()
+
+    def _ekstra_yillari_yukle(self):
+        satir = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='ekstra_yillar'").fetchone()
+        if not satir or not satir[0]:
+            return set()
+        return {int(y) for y in satir[0].split(",") if y.strip()}
+
+    def _ekstra_yil_kaydet(self, yil):
+        yillar = self._ekstra_yillari_yukle()
+        yillar.add(yil)
+        deger = ",".join(str(y) for y in sorted(yillar))
+        self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                        "VALUES ('ekstra_yillar', ?)", (deger,))
+        self.db.commit()
+
+    def _yil_dugmesi_ekle(self, yil):
+        if yil in self.yil_sirasi:
+            return
+        konum = bisect.bisect_left(self.yil_sirasi, yil)
+        b = self._sekme_dugmesi(self.yil_bar, str(yil), lambda y=yil: self._yil_sec(y))
+        b.bind("<Button-3>", lambda e, y=yil: self._yil_sag_tik(y))
+        self.yil_sirasi.insert(konum, yil)
+        self.yil_dugmeleri[yil] = b
+        self._yil_bar_yenile()
+
+    def _yil_bar_yenile(self):
+        for w in self.yil_bar.winfo_children():
+            w.pack_forget()
+        for y in self.yil_sirasi:
+            self.yil_dugmeleri[y].pack(side="left")
+        self.arti_dugme.pack(side="left")
+
+    def _arti_dugmesi_olustur(self):
+        self.arti_dugme = self._sekme_dugmesi(self.yil_bar, "+", self._arti_tiklandi)
+        self.arti_dugme.pack(side="left")
+
+    def _arti_tiklandi(self):
+        yeni_yil = (self.yil_sirasi[-1] if self.yil_sirasi else date.today().year) + 1
+        self._yil_dugmesi_ekle(yeni_yil)
+        self._ekstra_yil_kaydet(yeni_yil)
+        self._yil_sec(yeni_yil)
+
+    def _varsayilan_tarih(self):
+        bugun = date.today()
+        if (self.secili_yil, self.secili_ay) == (bugun.year, bugun.month):
+            return bugun
+        return date(self.secili_yil, self.secili_ay, 1)
+
+    def _yil_sec(self, yil):
+        self.secili_yil = yil
+        self._sekmeleri_boya()
+        self.listele()
+        self.yil_ozet_ciz()
+
+    def _ay_sec(self, ay):
+        self.secili_ay = ay
+        self._sekmeleri_boya()
+        self.listele()
+
+    def _yil_kaydir(self, yon):
+        if self.secili_yil not in self.yil_sirasi:
+            return
+        idx = self.yil_sirasi.index(self.secili_yil) + yon
+        if 0 <= idx < len(self.yil_sirasi):
+            self._yil_sec(self.yil_sirasi[idx])
+
+    def _yil_sag_tik(self, yil):
+        if yil not in self._ekstra_yillari_yukle():
+            return  # sadece "+" ile eklenen boş yıllar silinebilir
+        sayi = self.db.execute(
+            "SELECT COUNT(*) FROM kayitlar WHERE substr(tarih, 1, 4) = ?",
+            (str(yil),)).fetchone()[0]
+        if sayi:
+            messagebox.showinfo(
+                "Silinemez", f"{yil} yılında kayıt bulunduğu için sekme kaldırılamaz.")
+            return
+        if not messagebox.askyesno(
+                "Yıl Sekmesini Sil", f"{yil} yılı sekmesi kaldırılsın mı?"):
+            return
+        konum = self.yil_sirasi.index(yil)
+        self.yil_dugmeleri.pop(yil).destroy()
+        self.yil_sirasi.pop(konum)
+        ekstra = self._ekstra_yillari_yukle()
+        ekstra.discard(yil)
+        deger = ",".join(str(y) for y in sorted(ekstra))
+        self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                        "VALUES ('ekstra_yillar', ?)", (deger,))
+        self.db.commit()
+        if self.secili_yil == yil:
+            if not self.yil_sirasi:  # hiç sekme kalmadıysa bu yılı geri getir
+                self._yil_dugmesi_ekle(date.today().year)
+            self._yil_sec(self.yil_sirasi[min(konum, len(self.yil_sirasi) - 1)])
+
+    # ------------------------------------------------------------ Tema
+    def _tema_degistir(self):
+        self.tema = "acik" if self.tema == "koyu" else "koyu"
+        self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                        "VALUES ('tema', ?)", (self.tema,))
+        self.db.commit()
+        tema_uygula(self.tema)
+
+        # Filtre durumunu koru, arayüzü yeni renklerle baştan kur
+        eski_yil, eski_ay = self.secili_yil, self.secili_ay
+        eski = (self.f_tur.get(), self.f_kategori.get(), self.f_ara.get())
+        for w in self.winfo_children():
+            w.destroy()
+        self.configure(bg=BG)
+        self._stil()
+        self._arayuz()  # bugünün yıl/ayını seçip kuruluşu kendi içinde tamamlar
+        if eski_yil in self.yil_sirasi:
+            self.secili_yil = eski_yil
+            self.secili_ay = eski_ay
+            self._sekmeleri_boya()
+        self.yenile()
+        self.f_tur.set(eski[0] or "Tümü")
+        if eski[1] in self.f_kategori.cget("values"):
+            self.f_kategori.set(eski[1])
+        self.f_ara.insert(0, eski[2])
+        self.listele()
+
+    # ------------------------------------------------------------ Izgara hücreleri
+    def _izg_tekerlek(self, event):
+        """Yalnızca imleç ızgara alanının içindeyken kaydırır; diğer widget'ların
+        kendi tekerlek davranışına karışmaz."""
+        if not getattr(self, "izg_canvas", None) or not self.izg_canvas.winfo_exists():
+            return
+        w = event.widget
+        while isinstance(w, tk.Misc):
+            if w is self.izg_canvas:
+                self.izg_canvas.yview_scroll(int(-event.delta / 120), "units")
+                return
+            w = w.master
+
+    def _hucre(self, r, c, metin, bg, fg, kalin=False):
+        # Her hücrede sabit 2px'lik bir çerçeve payı var; normalde hücrenin kendi
+        # rengiyle boyandığı için görünmez, aktif hücrede maviye çevrilir. Kalınlık
+        # sabit olduğundan seçim gezerken sütun genişlikleri oynamaz.
+        lbl = tk.Label(self.izgara, text=metin, bg=bg, fg=fg,
+                       font=FONT_B if kalin else FONT, anchor="center",
+                       padx=4, pady=3, highlightthickness=2, highlightbackground=bg)
+        lbl.grid(row=r, column=c, sticky="nsew", padx=(1, 0), pady=(1, 0))
+        self.hucre[(r, c)] = lbl
+        return lbl
+
+    def _satir_rengi(self, r, tur):
+        no = self._veri_satir_sirasi.index(r) + 1
+        bg = ZEBRA if no % 2 == 0 else SURFACE
+        fg = GREEN if tur == "Gelir" else RED if tur == "Gider" else FG
+        return bg, fg
+
+    def _veri_satiri_yap(self, r, dbid, tur, degerler):
+        self.satir_dbid[r] = dbid
+        self.satir_tur[r] = tur
+        self._veri_satir_sirasi.append(r)
+        bg, fg = self._satir_rengi(r, tur)
+        no = self._hucre(r, 0, str(self._veri_satir_sirasi.index(r) + 1),
+                         SURF2, MUTED, kalin=True)
+        # Satır numarasına tıklama Excel'deki gibi TÜM satırı seçer
+        no.bind("<Button-1>", lambda e, rr=r: self._aktif_hucre_ayarla(rr, 1, kip="satir"))
+        no.bind("<Button-3>", lambda e, rr=r: self._sag_tik_menu_ac(e, rr))
+        for c, deger in enumerate(degerler, start=1):
+            cl = self._hucre(r, c, deger, bg, fg)
+            # Tek tıklama hücreyi seçer, çift tıklama düzenlemeye açar (Excel)
+            cl.bind("<Button-1>", lambda e, rr=r, cc=c: self._hucre_sec_tikla(rr, cc))
+            cl.bind("<Double-Button-1>", lambda e, rr=r, cc=c: self._hucre_tikla(rr, cc))
+            cl.bind("<Button-3>", lambda e, rr=r: self._sag_tik_menu_ac(e, rr))
+
+    def _satir_bicimle(self, r, tur, degerler):
+        _, fg = self._satir_rengi(r, tur)
+        for c, d in enumerate(degerler, start=1):
+            w = self.hucre.get((r, c))
+            if w:
+                w.config(text=d, fg=fg)
+        self.satir_tur[r] = tur
+
+    def _satir_no_yenile(self):
+        for i, r in enumerate(self._veri_satir_sirasi, start=1):
+            w = self.hucre.get((r, 0))
+            if w:
+                w.config(text=str(i))
+
+    def _satir_sec(self, r):
+        if self._secili_satir is not None:
+            eski = self.hucre.get((self._secili_satir, 0))
+            if eski:
+                eski.config(bg=SURF2, fg=MUTED, highlightbackground=SURF2)
+        self._secili_satir = r
+        yeni = self.hucre.get((r, 0))
+        if yeni:
+            yeni.config(bg=BLUE, fg=BTN_FG, highlightbackground=BLUE)
+
+    def _sutun_vurgu(self, c, acik):
+        w = self.hucre.get((0, c))
+        if w:
+            renk = BLUE if acik else SURF2
+            w.config(bg=renk, fg=BTN_FG if acik else FG, highlightbackground=renk)
+
+    # ------------------------------------------------------------ Aktif hücre (Excel tarzı)
+    def _hucre_varsayilan_bg(self, r, c):
+        """Vurgu kaldırılınca hücrenin dönmesi gereken arka plan."""
+        if r == 0 or c == 0:
+            return SURF2
+        if r not in self._veri_satir_sirasi:
+            return SURFACE
+        return self._satir_rengi(r, self.satir_tur.get(r))[0]
+
+    def _vurgu_temizle(self):
+        """Önceki seçim bandını ve aktif hücre çerçevesini eski haline döndürür.
+        Yalnızca gerçekten boyanmış hücrelere dokunur — her tuşta tüm ızgarayı
+        yeniden boyamak ok tuşuyla hızlı gezinmede takılmaya yol açıyordu."""
+        for rc in self._vurgulu_hucreler:
+            w = self.hucre.get(rc)
+            if w:
+                bg = self._hucre_varsayilan_bg(*rc)
+                w.config(bg=bg, highlightbackground=bg)
+        self._vurgulu_hucreler.clear()
+        if self._secili_sutun is not None:
+            self._sutun_vurgu(self._secili_sutun, False)
+            self._secili_sutun = None
+
+    def _aktif_hucre_ayarla(self, r, c, kip="hucre", gorunur=True):
+        """Aktif hücreyi taşır: mavi çerçeve, satır numarası ve sütun başlığı
+        vurgusu, satır/sütun kipinde ilgili bandın tonlanması."""
+        if r not in self.satir_dbid or not (1 <= c <= len(IZGARA_KOLONLAR)):
+            return
+        self._vurgu_temizle()
+        self._aktif_hucre = (r, c)
+        self._secim_kipi = kip
+
+        if kip == "satir":
+            bant = [(r, cc) for cc in range(1, len(IZGARA_KOLONLAR) + 1)]
+        elif kip == "sutun":
+            bant = [(rr, c) for rr in self._veri_satir_sirasi]
+        else:
+            bant = []
+        for rc in bant:
+            w = self.hucre.get(rc)
+            if w:
+                w.config(bg=SECIM, highlightbackground=SECIM)
+                self._vurgulu_hucreler.add(rc)
+
+        aktif = self.hucre.get((r, c))
+        if aktif:
+            aktif.config(highlightbackground=BLUE)
+            self._vurgulu_hucreler.add((r, c))
+
+        self._satir_sec(r)
+        self._secili_sutun = c
+        self._sutun_vurgu(c, True)
+        if gorunur:
+            self._hucreyi_gorunur_yap(r)
+        self.izg_canvas.focus_set()
+
+    def _hucreyi_gorunur_yap(self, r):
+        """Klavyeyle gezinirken aktif satırı kaydırma alanının içine getirir."""
+        w = self.hucre.get((r, 1))
+        if not w or not w.winfo_exists():
+            return
+        self.izgara.update_idletasks()
+        ust, yukseklik = w.winfo_y(), w.winfo_height()
+        alt = ust + yukseklik
+        toplam = max(1, self.izgara.winfo_height())
+        gorunen = self.izg_canvas.winfo_height()
+        y0 = self.izg_canvas.canvasy(0)
+        if ust < y0:
+            self.izg_canvas.yview_moveto(ust / toplam)
+        elif alt > y0 + gorunen:
+            self.izg_canvas.yview_moveto(max(0, alt - gorunen) / toplam)
+
+    # ------------------------------------------------------------ Sütun genişliği sürükleme
+    KOLON_KENAR_PX = 6
+
+    def _kolon_kenar_mi(self, widget, event):
+        return widget.winfo_width() - event.x <= self.KOLON_KENAR_PX
+
+    def _kolon_kenar_hover(self, event, c):
+        if self._resize_kolon is not None:
+            return  # sürükleme sürüyor, imleci değiştirme
+        event.widget.config(cursor="sb_h_double_arrow"
+                            if self._kolon_kenar_mi(event.widget, event) else "")
+
+    def _kolon_resize_basla(self, event, c):
+        self._resize_kolon = None
+        if self._kolon_kenar_mi(event.widget, event):
+            self._resize_kolon = c
+            self._resize_x0 = event.x_root
+            self._resize_w0 = self._kolon_genislikleri[c]
+
+    def _kolon_resize_suruklet(self, event, c):
+        if self._resize_kolon != c:
+            return
+        yeni = max(30, self._resize_w0 + (event.x_root - self._resize_x0))
+        self._kolon_genislikleri[c] = yeni
+        self.izgara.grid_columnconfigure(c, minsize=yeni)
+        self.bakiye_bar.grid_columnconfigure(c, minsize=yeni)  # sabit çubukla hizalı kalsın
+
+    def _kolon_resize_birak(self, event, c):
+        if self._resize_kolon != c:
+            return
+        self._resize_kolon = None
+        self._kolon_genislikleri_kaydet()
+
+    # ------------------------------------------------------------ Klavye (Excel tuş haritası)
+    def _satir_indeksi(self, r):
+        try:
+            return self._veri_satir_sirasi.index(r)
+        except ValueError:
+            return None
+
+    def _hucre_tasi(self, dr, dc, sar=False):
+        """Aktif hücreyi taşır. sar=True (Tab) satır sonunda alt satırın başına
+        geçer; ok tuşlarında kenarda durulur."""
+        if self._aktif_hucre is None:
+            return
+        r, c = self._aktif_hucre
+        i = self._satir_indeksi(r)
+        if i is None:
+            return
+        son_c = len(IZGARA_KOLONLAR)
+        nc, ni = c + dc, i + dr
+        if sar:
+            if nc > son_c:
+                nc, ni = 1, ni + 1
+            elif nc < 1:
+                nc, ni = son_c, ni - 1
+        nc = min(max(nc, 1), son_c)
+        ni = min(max(ni, 0), len(self._veri_satir_sirasi) - 1)
+        self._aktif_hucre_ayarla(self._veri_satir_sirasi[ni], nc)
+
+    def _sayfa_satiri(self):
+        """PageUp/PageDown için bir ekrana sığan satır sayısı."""
+        ornek = self.hucre.get((self._veri_satir_sirasi[0], 1)) if self._veri_satir_sirasi else None
+        h = ornek.winfo_height() if ornek and ornek.winfo_exists() else 30
+        return max(1, self.izg_canvas.winfo_height() // max(1, h))
+
+    def _izgara_tus(self, event):
+        """Izgara odaktayken (editör kapalı) tuşları Excel gibi yorumlar."""
+        if self._aktif_ed or self._aktif_hucre is None:
+            return None
+        r, c = self._aktif_hucre
+        ks = event.keysym
+        shift = bool(event.state & 0x0001)
+        ctrl = bool(event.state & 0x0004)
+        son_c = len(IZGARA_KOLONLAR)
+        satirlar = self._veri_satir_sirasi
+
+        if ks == "Up":
+            self._hucre_tasi(-1, 0)
+        elif ks == "Down":
+            self._hucre_tasi(1, 0)
+        elif ks == "Left":
+            self._hucre_tasi(0, -1)
+        elif ks == "Right":
+            self._hucre_tasi(0, 1)
+        elif ks in ("Tab", "ISO_Left_Tab"):
+            self._hucre_tasi(0, -1 if (shift or ks == "ISO_Left_Tab") else 1, sar=True)
+        elif ks == "Return":
+            self._hucre_tasi(-1 if shift else 1, 0)
+        elif ks == "Home":
+            self._aktif_hucre_ayarla(satirlar[0] if ctrl else r, 1)
+        elif ks == "End":
+            self._aktif_hucre_ayarla(satirlar[-1] if ctrl else r, son_c if not ctrl else son_c)
+        elif ks == "Prior":
+            self._hucre_tasi(-self._sayfa_satiri(), 0)
+        elif ks == "Next":
+            self._hucre_tasi(self._sayfa_satiri(), 0)
+        elif ks == "F2":
+            self._hucre_ac(r, c)
+        elif ks in ("Delete", "BackSpace"):
+            self._secimi_temizle()
+        elif event.char and event.char.isprintable() and not ctrl:
+            self._hucre_ac(r, c, baslangic=event.char)
+        else:
+            return None
+        return "break"
+
+    def _hucre_sec_tikla(self, r, c):
+        """Tek tıklama: açık düzenleyiciyi kapatıp hücreyi seçer."""
+        self._editoru_bitir()
+        self._aktif_hucre_ayarla(r, c)
+
+    def _hucre_tikla(self, r, c):
+        self._hucre_ac(r, c)
+
+    def _baslik_tikla(self, event, c):
+        """Sütun başlığı: kenardaysa genişlik sürükleme, değilse sütun seçimi."""
+        self._kolon_resize_basla(event, c)
+        if self._resize_kolon is None and self._veri_satir_sirasi:
+            self._editoru_bitir()
+            self._aktif_hucre_ayarla(self._veri_satir_sirasi[0], c, kip="sutun")
+
+    def _kolon_otomatik_genislet(self, event, c):
+        """Başlık kenarına çift tıklama: sütunu en uzun içeriğe göre genişletir."""
+        if not self._kolon_kenar_mi(event.widget, event):
+            return
+        olcer = tkfont.Font(font=FONT)
+        olcer_b = tkfont.Font(font=FONT_B)
+        en = olcer_b.measure(IZGARA_KOLONLAR[c - 1][1])
+        for r in self._veri_satir_sirasi:
+            w = self.hucre.get((r, c))
+            if w:
+                en = max(en, olcer.measure(w.cget("text")))
+        yeni = max(IZGARA_KOLONLAR[c - 1][2], en + 24)  # kenar boşluğu payı
+        self._kolon_genislikleri[c] = yeni
+        self.izgara.grid_columnconfigure(c, minsize=yeni)
+        self.bakiye_bar.grid_columnconfigure(c, minsize=yeni)
+        self._kolon_genislikleri_kaydet()
+
+    # ------------------------------------------------------------ Temizleme / pano / geri alma
+    def _secimi_temizle(self):
+        """Delete/BackSpace: hücre kipinde tek hücreyi, satır kipinde kaydı,
+        sütun kipinde o sütunu tüm satırlarda temizler. Tümü Ctrl+Z ile geri alınır."""
+        if self._aktif_hucre is None:
+            return
+        r, c = self._aktif_hucre
+        if self._secim_kipi == "satir":
+            self._kaydi_sil(r, sor=False)
+            return
+        hedefler = ([(rr, c) for rr in list(self._veri_satir_sirasi)]
+                    if self._secim_kipi == "sutun" else [(r, c)])
+        self._geri_al_grup_basla()
+        for rr, cc in hedefler:
+            w = self.hucre.get((rr, cc))
+            if w and w.cget("text"):
+                w.config(text="")
+                self._satiri_kaydet(rr)
+        self._geri_al_grup_bitir()
+
+    def _hucre_kopyala(self, event=None):
+        if self._aktif_hucre is None:
+            return None
+        w = self.hucre.get(self._aktif_hucre)
+        if w:
+            self.clipboard_clear()
+            self.clipboard_append(w.cget("text"))
+        return "break"
+
+    def _hucre_yapistir(self, event=None):
+        if self._aktif_hucre is None:
+            return None
+        try:
+            pano = self.clipboard_get()
+        except tk.TclError:
+            return "break"
+        # Excel'den gelen çok satırlı/sekmeli içerikten yalnızca ilk hücreyi al
+        deger = self._turkce_duzelt(pano.splitlines()[0].split("\t")[0].strip()
+                                    if pano.strip() else "")
+        r, c = self._aktif_hucre
+        alan = IZGARA_KOLONLAR[c - 1][0]
+        if alan == "tutar":
+            deger = deger.replace("₺", "").replace(" ", "").strip()
+            if not self._tutar_gecerli(deger):
+                return "break"
+        elif alan == "tur" and deger not in ("", "Gelir", "Gider"):
+            return "break"
+        w = self.hucre.get((r, c))
+        if w:
+            w.config(text=deger)
+            self._satiri_kaydet(r)
+        return "break"
+
+    def _geri_al_grup_basla(self):
+        self._geri_al_grup = []
+
+    def _geri_al_grup_bitir(self):
+        grup, self._geri_al_grup = self._geri_al_grup, None
+        if grup:
+            self._geri_al_yigini.append(grup)
+            del self._geri_al_yigini[:-50]  # yığını sınırla
+
+    def _geri_al_kaydet(self, islem):
+        """islem = (tur, dbid, eski_veriler, yeni_veriler). Bir grup açıksa
+        oraya, değilse tek adımlık kendi grubuna yazılır."""
+        if self._geri_al_grup is not None:
+            self._geri_al_grup.append(islem)
+        else:
+            self._geri_al_yigini.append([islem])
+            del self._geri_al_yigini[:-50]
+
+    def _geri_al(self, event=None):
+        """Ctrl+Z: son kullanıcı işlemini (grup halinde) tersine çevirir."""
+        if not self._geri_al_yigini:
+            return "break"
+        self._editoru_iptal()
+        for tur, dbid, eski, yeni in reversed(self._geri_al_yigini.pop()):
+            if tur == "ekle":
+                self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
+            elif tur == "guncelle":
+                self.db.execute("UPDATE kayitlar SET tarih=?, tur=?, kategori=?, "
+                                "aciklama=?, tutar=? WHERE id=?", tuple(eski) + (dbid,))
+            elif tur == "sil":
+                self.db.execute("INSERT INTO kayitlar (id, tarih, tur, kategori, "
+                                "aciklama, tutar) VALUES (?, ?, ?, ?, ?, ?)",
+                                (dbid,) + tuple(eski))
+        self.db.commit()
+        self.yenile()
+        return "break"
+
+    def _sag_tik_menu_ac(self, event, r):
+        self._editoru_bitir()  # açık düzenleyici varsa önce kaydet/kapat
+        self._satir_sec(r)
+        self._sag_tik_menu.tk_popup(event.x_root, event.y_root)
+
+    def _hucre_ac(self, r, c, baslangic=None):
+        """Hücre düzenleyicisini açar. `baslangic` doluysa (kullanıcı doğrudan
+        yazmaya başladı) hücre boş açılır ve o karakterle devam eder — Excel'de
+        seçili hücreye yazmaya başlamak içeriği değiştirmesiyle aynı."""
+        # Aynı anda tek düzenleyici: yenisini açmadan önce açık olanı kapatıp kaydet
+        self._editoru_bitir()
+        if r not in self.satir_dbid:
+            return
+        lbl = self.hucre.get((r, c))
+        if lbl is None:
+            return
+        self._aktif_hucre_ayarla(r, c, gorunur=True)
+        alan = IZGARA_KOLONLAR[c - 1][0]
+        mevcut = "" if baslangic else lbl.cget("text")
+
+        if alan == "tur":
+            widget = ttk.Combobox(self.izgara, values=["Gelir", "Gider"],
+                                  state="readonly", font=FONT, width=1)
+            widget.set(self._onek_esle(["Gelir", "Gider"], baslangic, lbl.cget("text"))
+                       if baslangic else (mevcut or "Gider"))
+            # Editör açıkken de harfe basmak listede dolaşsın (Gelir ↔ Gider)
+            widget.bind("<Key>", lambda e, w=widget: self._combobox_harf(e, w))
+        elif alan == "kategori":
+            tur_degeri = self.hucre[(r, 2)].cget("text") or "Gider"
+            kats = self._kategorileri_getir(tur_degeri)
+            widget = self._tr_bagla(ttk.Combobox(self.izgara, values=kats,
+                                                 font=FONT, width=1))
+            widget.set(baslangic if baslangic else mevcut)
+        elif alan == "tarih":
+            widget = self._entry(self.izgara)
+            widget.insert(0, baslangic if baslangic else
+                          (mevcut or self._varsayilan_tarih().strftime("%d.%m.%Y")))
+        elif alan == "tutar":
+            # Yalnızca sayı kabul et: harf/simge tuşları hücreye hiç girmesin
+            widget = self._entry(self.izgara, validate="key",
+                                 validatecommand=(self.register(self._tutar_gecerli), "%P"))
+            widget.insert(0, baslangic if baslangic else
+                          mevcut.replace("₺", "").replace("+", "")
+                          .replace("−", "").replace("-", "").strip())
+        else:  # aciklama
+            widget = self._entry(self.izgara)
+            widget.insert(0, baslangic if baslangic else mevcut)
+
+        lbl.grid_remove()
+        widget.grid(row=r, column=c, sticky="nsew", padx=(1, 0), pady=(1, 0))
+        widget.focus_set()
+        # tk.Entry, ttk.Entry'nin alt sınıfı DEĞİL — yalnızca ttk.Entry'ye bakmak
+        # tarih/tutar/açıklama kutularında seçimi hiç çalıştırmıyordu
+        if isinstance(widget, (tk.Entry, ttk.Entry)) and alan != "tur":
+            if baslangic:
+                widget.icursor("end")   # yazmaya devam: imleç sonda, seçim yok
+            else:
+                widget.select_range(0, "end")
+        ed = {"widget": widget, "lbl": lbl, "r": r, "c": c, "alan": alan}
+        self._aktif_ed = ed
+        # Her olay kendi editörünü referans alır; eski editörden gelen gecikmiş
+        # <FocusOut> yeni açılan editörü kapatmaz (çift tıklama sorununu önler)
+        widget.bind("<Return>", lambda e, ed=ed: self._ed_gec(ed, -1 if e.state & 1 else 1, 0))
+        widget.bind("<Tab>", lambda e, ed=ed: self._ed_gec(ed, 0, 1))
+        widget.bind("<ISO_Left_Tab>", lambda e, ed=ed: self._ed_gec(ed, 0, -1))
+        widget.bind("<Shift-Tab>", lambda e, ed=ed: self._ed_gec(ed, 0, -1))
+        widget.bind("<Escape>", lambda e, ed=ed: self._editoru_iptal(ed))
+        widget.bind("<FocusOut>", lambda e, ed=ed: self._editoru_bitir(ed))
+        if isinstance(widget, ttk.Combobox):
+            widget.bind("<<ComboboxSelected>>", lambda e, ed=ed: self._editoru_bitir(ed))
+
+    def _combobox_harf(self, event, w):
+        """Salt-okunur açılır listede harfe basınca eşleşen değere atlar."""
+        if not event.char or not event.char.isprintable():
+            return None
+        w.set(self._onek_esle(list(w.cget("values")), event.char, w.get()))
+        return "break"
+
+    @staticmethod
+    def _onek_esle(degerler, harf, mevcut):
+        """Windows liste davranışı: basılan harfle başlayan değere atlar, aynı
+        harfe tekrar basılınca eşleşenler arasında döner."""
+        esles = [d for d in degerler if tr_kucuk(d).startswith(tr_kucuk(harf))]
+        if not esles:
+            return mevcut
+        return esles[(esles.index(mevcut) + 1) % len(esles)] if mevcut in esles else esles[0]
+
+    @staticmethod
+    def _tutar_gecerli(metin):
+        """Tutar hücresi doğrulaması: yalnızca rakam, binlik ayırıcı nokta ve
+        en fazla bir ondalık virgül. Boş değere izin verilir (silme için)."""
+        if metin == "":
+            return True
+        if any(ch not in "0123456789.," for ch in metin):
+            return False
+        return metin.count(",") <= 1
+
+    def _alt_satir(self, r):
+        try:
+            i = self._veri_satir_sirasi.index(r)
+        except ValueError:
+            return None
+        return self._veri_satir_sirasi[i + 1] if i + 1 < len(self._veri_satir_sirasi) else None
+
+    def _ed_gec(self, ed, dr, dc):
+        """Enter → alt/üst satır, Tab → yan hücre. Excel'de olduğu gibi düzenleme
+        kapanır ve yalnızca SEÇİM taşınır; yeni hücre düzenleme kipine girmez
+        (yazmaya başlayınca zaten kendiliğinden açılır)."""
+        self._editoru_bitir(ed)
+        self._hucre_tasi(dr, dc, sar=bool(dc))
+        return "break"
+
+    def _editoru_bitir(self, ed=None):
+        if ed is None:
+            ed = self._aktif_ed
+        if not ed or ed is not self._aktif_ed:
+            return  # bu editör artık aktif değil (eskimiş olay) — yok say
+        self._aktif_ed = None
+        # Aktif hücre ve sütun vurgusu düzenleme bitince de durur (Excel'de
+        # hücre seçili kalır); yalnızca düzenleme kipinden çıkılır
+        w, lbl, r = ed["widget"], ed["lbl"], ed["r"]
+        if not w.winfo_exists():
+            return
+        deger = self._turkce_duzelt(w.get().strip())
+        w.destroy()
+        if lbl.winfo_exists():
+            lbl.config(text=deger)
+            lbl.grid()  # gizlenen etiketi geri getir
+        # Tür seçilir seçilmez satırı renklendir; satır henüz eksik olsa da
+        # kullanıcı Gelir/Gider seçimini renkten görebilmeli
+        if ed["alan"] == "tur" and r in self.satir_tur:
+            self.satir_tur[r] = deger or None
+            _, fg = self._satir_rengi(r, deger)
+            for c in range(1, len(IZGARA_KOLONLAR) + 1):
+                hucre = self.hucre.get((r, c))
+                if hucre:
+                    hucre.config(fg=fg)
+        self._satiri_kaydet(r)
+
+    def _editoru_iptal(self, ed=None):
+        if ed is None:
+            ed = self._aktif_ed
+        if not ed or ed is not self._aktif_ed:
+            return
+        self._aktif_ed = None
+        if ed["widget"].winfo_exists():
+            ed["widget"].destroy()
+        if ed["lbl"].winfo_exists():
+            ed["lbl"].grid()
+        self.izg_canvas.focus_set()
+        return "break"
+
+    def _satir_degerleri(self, r):
+        return [self.hucre[(r, c)].cget("text").strip() for c in range(1, 6)]
+
+    def _satiri_kaydet(self, r):
+        """Satırı doğrular ve veritabanına yazar; başarılıysa yerinde biçimler.
+        Tüm ızgarayı yeniden kurmaz — başka hücreye tıklama tek seferde çalışır."""
+        if r not in self.satir_dbid:
+            return
+        tarih_metni, tur, kategori, aciklama, tutar_metni = self._satir_degerleri(r)
+        tutar_ham = (tutar_metni.replace("₺", "").replace("+", "")
+                     .replace("−", "").replace("-", "").strip())
+        if not (tarih_metni and tur in ("Gelir", "Gider") and kategori and tutar_ham):
+            return self._gecersizse_sil(r)  # satır eksik: yeni satırda bekle, kayıtlıysa sil
+        try:
+            tarih = datetime.strptime(tarih_metni, "%d.%m.%Y").date()
+        except ValueError:
+            return self._gecersizse_sil(r)
+        try:
+            tutar = float(tutar_ham.replace(".", "").replace(",", ".")
+                          if "," in tutar_ham else tutar_ham.replace(",", "."))
+            if tutar <= 0:
+                return self._gecersizse_sil(r)
+        except ValueError:
+            return self._gecersizse_sil(r)
+
+        veriler = (tarih.isoformat(), tur, kategori, aciklama, tutar)
+        dbid = self.satir_dbid.get(r)
+        yeni_kayit = dbid is None
+        # Excel gibi sessiz kaydetme — onay sorulmaz, yanlışlık Ctrl+Z ile alınır
+        if yeni_kayit:
+            cur = self.db.execute(
+                "INSERT INTO kayitlar (tarih, tur, kategori, aciklama, tutar) "
+                "VALUES (?, ?, ?, ?, ?)", veriler)
+            self.satir_dbid[r] = cur.lastrowid
+            self._geri_al_kaydet(("ekle", cur.lastrowid, None, veriler))
+        else:
+            eski = self.db.execute(
+                "SELECT tarih, tur, kategori, aciklama, tutar FROM kayitlar "
+                "WHERE id=?", (dbid,)).fetchone()
+            degisti = (eski is None or eski[0] != veriler[0] or eski[1] != veriler[1]
+                       or eski[2] != veriler[2] or (eski[3] or "") != veriler[3]
+                       or abs(eski[4] - tutar) >= 0.005)
+            if not degisti:
+                return  # değişiklik yok: dokunma
+            self.db.execute("UPDATE kayitlar SET tarih=?, tur=?, kategori=?, "
+                            "aciklama=?, tutar=? WHERE id=?", veriler + (dbid,))
+            self._geri_al_kaydet(("guncelle", dbid, eski, veriler))
+        self.db.commit()
+
+        # Kayıt geçerli ay/filtre ile eşleşmiyorsa ızgarada kalmamalı: aksi halde
+        # satır görünür ama toplamlara girmez. Yeni yıl varsa sekmesini de aç.
+        self._yil_dugmesi_ekle(tarih.year)
+        sql_f, p_f = self._filtreli_sorgu()
+        gorunur = self.db.execute(f"SELECT 1 FROM ({sql_f}) WHERE id = ?",
+                                  p_f + [self.satir_dbid[r]]).fetchone()
+        if not gorunur:
+            messagebox.showinfo(
+                "Kayıt Kaydedildi",
+                f"Kayıt {tarih.strftime('%d.%m.%Y')} tarihiyle kaydedildi.\n"
+                "Geçerli ay sekmesi/filtresi bu kaydı kapsamadığı için "
+                "satır listeden kaldırıldı.")
+            self.yenile()
+            return
+
+        # Boş satır dolunca yerine taze bir boş satır ekle (giriş yeri hep kalsın)
+        if yeni_kayit:
+            self._veri_satiri_yap(self._sonraki_r, None, None, ["", "", "", "", ""])
+            self._sonraki_r += 1
+            self._satir_no_yenile()
+
+        isaret = "+" if tur == "Gelir" else "−"
+        self._satir_bicimle(r, tur, [tarih.strftime("%d.%m.%Y"), tur, kategori,
+                                     aciklama, f"{isaret}{para(tutar)}"])
+        if kategori not in self.f_kategori.cget("values"):
+            self.f_kategori.config(values=list(self.f_kategori.cget("values")) + [kategori])
+        self._ozetleri_guncelle()
+
+    def _ozetleri_guncelle(self):
+        """Kartlardaki ve ızgaranın bakiye satırındaki değerleri (geçerli filtreye
+        göre) veritabanından yeniden hesaplar."""
+        sql, p = self._filtreli_sorgu()
+        gelir = gider = 0.0
+        for _, _, tur, _, _, tutar in self.db.execute(sql, p):
+            if tur == "Gelir":
+                gelir += tutar
+            else:
+                gider += tutar
+        bakiye = gelir - gider
+        self.l_gelir.config(text=para(gelir))
+        self.l_gider.config(text=para(gider))
+        self.l_bakiye.config(text=para(bakiye), fg=BLUE if bakiye >= 0 else RED)
+        w = self.bakiye_hucre.get(5)
+        if w:
+            w.config(text=para(bakiye))
+
+    def sil(self):
+        self._editoru_bitir()
+        self._kaydi_sil()
+
+    def _gecersizse_sil(self, r):
+        """Kayıtlı bir satır eksik/geçersiz hale getirildiyse (ör. Tutar hücresi
+        temizlendi) kaydı siler — böylece ızgarada görünen ile veritabanındaki
+        hep aynı kalır. Ctrl+Z ile geri alınabilir."""
+        dbid = self.satir_dbid.get(r)
+        if dbid is None:
+            return  # zaten kaydedilmemiş boş satır: bekle
+        eski = self.db.execute(
+            "SELECT tarih, tur, kategori, aciklama, tutar FROM kayitlar WHERE id=?",
+            (dbid,)).fetchone()
+        self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
+        self.db.commit()
+        if eski:
+            self._geri_al_kaydet(("sil", dbid, eski, None))
+        self.satir_dbid[r] = None
+        self.satir_tur[r] = None
+        self._ozetleri_guncelle()
+
+    def _kaydi_sil(self, r=None, sor=True):
+        if r is None:
+            r = self._secili_satir
+        dbid = self.satir_dbid.get(r) if r is not None else None
+        if dbid is None:
+            if sor:
+                messagebox.showinfo("Seçim Yok", "Silmek için önce bir kayıt satırı seçin.")
+            return
+        if sor and not messagebox.askyesno(
+                "Kaydı Sil", "Seçili kayıt kalıcı olarak silinsin mi?"):
+            return
+        eski = self.db.execute(
+            "SELECT tarih, tur, kategori, aciklama, tutar FROM kayitlar WHERE id=?",
+            (dbid,)).fetchone()
+        self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
+        self.db.commit()
+        if eski:
+            self._geri_al_kaydet(("sil", dbid, eski, None))
+        self.yenile()
+
+    # ------------------------------------------------------------ Listeleme
+    def _filtreli_sorgu(self):
+        sql = ("SELECT id, tarih, tur, kategori, aciklama, tutar FROM kayitlar "
+               "WHERE substr(tarih, 1, 7) = ?")
+        p = [f"{self.secili_yil}-{self.secili_ay:02d}"]
+        if self.f_tur.get() not in ("", "Tümü"):
+            sql += " AND tur = ?"
+            p.append(self.f_tur.get())
+        if self.f_kategori.get() not in ("", "Tümü"):
+            sql += " AND kategori = ?"
+            p.append(self.f_kategori.get())
+        ara = self._turkce_duzelt(self.f_ara.get().strip())
+        if ara:
+            # trkucuk: SQLite LIKE'ı yalnızca ASCII harfleri katlar; "şeker"
+            # araması "Şeker" kaydını bulamıyordu
+            sql += " AND (trkucuk(aciklama) LIKE ? OR trkucuk(kategori) LIKE ?)"
+            kalip = f"%{tr_kucuk(ara)}%"
+            p += [kalip, kalip]
+        sql += " ORDER BY tarih DESC, id DESC"
+        return sql, p
+
+    @staticmethod
+    def _ay_adi(kod):  # "2026-07" -> "Temmuz 2026"
+        y, a = kod.split("-")
+        return f"{AYLAR[int(a) - 1]} {y}"
+
+    def yenile(self):
+        for y in {int(r[0][:4]) for r in self.db.execute(
+                "SELECT DISTINCT substr(tarih, 1, 4) FROM kayitlar")}:
+            self._yil_dugmesi_ekle(y)
+
+        katlar = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT kategori FROM kayitlar ORDER BY 1")]
+        mevcut_kat = self.f_kategori.get()
+        self.f_kategori.config(values=["Tümü"] + katlar)
+        if not mevcut_kat or (mevcut_kat != "Tümü" and mevcut_kat not in katlar):
+            self.f_kategori.set("Tümü")
+
+        self.listele()
+        self.yil_ozet_ciz()
+        self.grafik_ciz()
+
+    BOS_SATIR_SAYISI = 20  # ızgaranın altındaki boş alanı daraltıp daha çok satır göstermek için
+
+    def listele(self):
+        self._editoru_iptal()
+        # Tazeleme sonrası aktif hücre aynı konumda kalsın (silme/geri alma da
+        # buradan geçtiği için seçim kaybolmuyor)
+        onceki = self._aktif_hucre
+        onceki_sira = self._satir_indeksi(onceki[0]) if onceki else None
+        for w in self.izgara.winfo_children():
+            w.destroy()
+        for w in self.bakiye_bar.winfo_children():
+            w.destroy()
+        self.bakiye_hucre.clear()
+        self.hucre.clear()
+        self.satir_dbid.clear()
+        self.satir_tur.clear()
+        self._veri_satir_sirasi.clear()
+        self._vurgulu_hucreler.clear()
+        self._secili_satir = None
+        self._secili_sutun = None
+        self._aktif_hucre = None
+        self._secim_kipi = "hucre"
+
+        # Alan başlıkları satırı (numarasız, sabit) — sütun genişliği bu başlık
+        # hücrelerinin sağ kenarından sürüklenerek Excel'deki gibi ayarlanır
+        self._hucre(0, 0, "", SURF2, MUTED, kalin=True)
+        for c, (_, bas, _, _) in enumerate(IZGARA_KOLONLAR, start=1):
+            w = self._hucre(0, c, bas, SURF2, FG, kalin=True)
+            w.config(cursor="")
+            w.bind("<Motion>", lambda e, cc=c: self._kolon_kenar_hover(e, cc))
+            w.bind("<Leave>", lambda e: e.widget.config(cursor=""))
+            w.bind("<Button-1>", lambda e, cc=c: self._baslik_tikla(e, cc))
+            w.bind("<B1-Motion>", lambda e, cc=c: self._kolon_resize_suruklet(e, cc))
+            w.bind("<ButtonRelease-1>", lambda e, cc=c: self._kolon_resize_birak(e, cc))
+            w.bind("<Double-Button-1>", lambda e, cc=c: self._kolon_otomatik_genislet(e, cc))
+
+        sql, p = self._filtreli_sorgu()
+        gelir = gider = 0.0
+        r = 1
+        for kid, tarih, tur, kat, acik, tutar in self.db.execute(sql, p):
+            if tur == "Gelir":
+                gelir += tutar
+            else:
+                gider += tutar
+            isaret = "+" if tur == "Gelir" else "−"
+            self._veri_satiri_yap(r, kid, tur, [
+                datetime.fromisoformat(tarih).strftime("%d.%m.%Y"),
+                tur, kat, acik, f"{isaret}{para(tutar)}"])
+            r += 1
+        for _ in range(self.BOS_SATIR_SAYISI):
+            self._veri_satiri_yap(r, None, None, ["", "", "", "", ""])
+            r += 1
+        self._sonraki_r = r
+
+        bakiye = gelir - gider
+        for c in range(6):
+            metin = "Bakiye" if c == 4 else (para(bakiye) if c == 5 else "")
+            lbl = tk.Label(self.bakiye_bar, text=metin, bg=SURF2, fg=FG,
+                          font=FONT_B, anchor="center", padx=6, pady=5)
+            lbl.grid(row=0, column=c, sticky="nsew", padx=(1, 0), pady=(1, 0))
+            self.bakiye_hucre[c] = lbl
+
+        self.l_gelir.config(text=para(gelir))
+        self.l_gider.config(text=para(gider))
+        self.l_bakiye.config(text=para(bakiye), fg=BLUE if bakiye >= 0 else RED)
+        self.izgara.update_idletasks()
+        self.izg_canvas.configure(scrollregion=self.izg_canvas.bbox("all"))
+
+        # Aktif hücreyi geri koy (yoksa ilk hücreyi seç) — ızgara her zaman
+        # klavyeye hazır olmalı
+        if self._veri_satir_sirasi:
+            sira = min(onceki_sira or 0, len(self._veri_satir_sirasi) - 1)
+            sutun = onceki[1] if onceki else 1
+            self._aktif_hucre_ayarla(self._veri_satir_sirasi[sira], sutun,
+                                     gorunur=False)
+
+    # ------------------------------------------------------------ Yıllık Özet
+    def yil_ozet_ciz(self):
+        yil = self.secili_yil
+        self.yil_ozet_baslik.config(text=f"{yil} Yılı Özeti")
+        for w in self.yil_ozet_f.winfo_children():
+            w.destroy()
+
+        # Önceki yıllardan devreden bakiye
+        devir = self.db.execute(
+            "SELECT COALESCE(SUM(CASE WHEN tur='Gelir' THEN tutar ELSE -tutar END), 0) "
+            "FROM kayitlar WHERE tarih < ?", (f"{yil}-01-01",)).fetchone()[0]
+
+        aylik = {a: [0.0, 0.0] for a in range(1, 13)}
+        for ay_kodu, tur, toplam in self.db.execute(
+                "SELECT substr(tarih, 6, 2), tur, SUM(tutar) FROM kayitlar "
+                "WHERE substr(tarih, 1, 4) = ? GROUP BY 1, 2", (str(yil),)):
+            aylik[int(ay_kodu)][0 if tur == "Gelir" else 1] = toplam
+
+        basliklar = ("Ay", "Gelir", "Gider", "Aylık Fark", "Genel Bakiye")
+        genislik = (12, 16, 16, 16, 18)
+        for kolon in range(5):
+            self.yil_ozet_f.columnconfigure(kolon, weight=1 if kolon else 0)
+
+        def hucre(satir, kolon, metin, renk=FG, koyu=False, arka=None, hiza="e"):
+            lbl = tk.Label(self.yil_ozet_f, text=metin, bg=arka or BG, fg=renk,
+                           font=FONT_B if koyu else FONT, anchor="w" if hiza == "w" else "e",
+                           padx=10, pady=5, width=genislik[kolon])
+            lbl.grid(row=satir, column=kolon, sticky="nsew")
+            return lbl
+
+        for kolon, b in enumerate(basliklar):
+            hucre(0, kolon, b, renk=BTN_FG, koyu=True, arka=BLUE,
+                  hiza="w" if kolon == 0 else "e")
+
+        satir_no = 1
+        running = devir
+        toplam_gelir = toplam_gider = 0.0
+
+        if abs(devir) > 0.005:
+            arka = ZEBRA
+            hucre(satir_no, 0, "Devir", arka=arka, hiza="w", koyu=True)
+            hucre(satir_no, 1, "", arka=arka)
+            hucre(satir_no, 2, "", arka=arka)
+            hucre(satir_no, 3, "", arka=arka)
+            hucre(satir_no, 4, para(devir), koyu=True, arka=arka,
+                  renk=BLUE if devir >= 0 else RED)
+            satir_no += 1
+
+        for ay in range(1, 13):
+            g, gd = aylik[ay]
+            if g == 0 and gd == 0:
+                continue
+            fark = g - gd
+            running += fark
+            toplam_gelir += g
+            toplam_gider += gd
+            arka = ZEBRA if satir_no % 2 == 0 else BG
+            hucre(satir_no, 0, AYLAR[ay - 1], arka=arka, hiza="w")
+            hucre(satir_no, 1, para(g), renk=GREEN, arka=arka)
+            hucre(satir_no, 2, para(gd), renk=RED, arka=arka)
+            hucre(satir_no, 3, ("+" if fark >= 0 else "−") + para(abs(fark)),
+                  renk=GREEN if fark >= 0 else RED, arka=arka)
+            hucre(satir_no, 4, para(running), koyu=True, arka=arka,
+                  renk=BLUE if running >= 0 else RED)
+            satir_no += 1
+
+        if satir_no == 1 or (satir_no == 2 and abs(devir) > 0.005):
+            tk.Label(self.yil_ozet_f, text=f"\n{yil} yılında henüz kayıt yok.",
+                     bg=BG, fg=MUTED, font=FONT_HEAD).grid(
+                         row=satir_no, column=0, columnspan=5, pady=20)
+            return
+
+        fark_t = toplam_gelir - toplam_gider
+        hucre(satir_no, 0, "Yıl Toplamı", koyu=True, arka=PANEL, hiza="w")
+        hucre(satir_no, 1, para(toplam_gelir), renk=GREEN, koyu=True, arka=PANEL)
+        hucre(satir_no, 2, para(toplam_gider), renk=RED, koyu=True, arka=PANEL)
+        hucre(satir_no, 3, ("+" if fark_t >= 0 else "−") + para(abs(fark_t)),
+              renk=GREEN if fark_t >= 0 else RED, koyu=True, arka=PANEL)
+        hucre(satir_no, 4, para(running), koyu=True, arka=PANEL,
+              renk=BLUE if running >= 0 else RED)
+
+    # ------------------------------------------------------------ Grafik
+    def _grafik_aralik_sec(self, ay):
+        self.grafik_aralik = ay
+        self._grafik_dugme_boya()
+        self.grafik_ciz()
+
+    def _grafik_dugme_boya(self):
+        for ay, b in self.grafik_dugmeleri.items():
+            if ay == self.grafik_aralik:
+                b.config(bg=BLUE, fg=BTN_FG, activebackground=BLUE)
+            else:
+                b.config(bg=PANEL, fg=MUTED, activebackground=SURF2)
+    def grafik_ciz(self):
+        c = self.grafik
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 50 or h < 50:
+            return
+
+        veriler = {}  # kod -> [gelir, gider]
+        for kod, tur, toplam in self.db.execute(
+                "SELECT substr(tarih, 1, 7), tur, SUM(tutar) FROM kayitlar "
+                "GROUP BY 1, 2"):
+            veriler.setdefault(kod, [0.0, 0.0])
+            veriler[kod][0 if tur == "Gelir" else 1] = toplam
+        aylar = sorted(veriler)[-self.grafik_aralik:]
+
+        baslik = {3: "Son 3 Ayın", 6: "Son 6 Ayın", 12: "Son 1 Yılın"}.get(
+            self.grafik_aralik, "Tüm Zamanların")
+        c.create_text(w / 2, 24, text=f"{baslik} Gelir / Gider Özeti",
+                      fill=FG, font=FONT_HEAD)
+        # Gösterge
+        c.create_rectangle(w / 2 - 110, 44, w / 2 - 94, 58, fill=GREEN, width=0)
+        c.create_text(w / 2 - 88, 51, text="Gelir", fill=MUTED, font=FONT, anchor="w")
+        c.create_rectangle(w / 2 + 20, 44, w / 2 + 36, 58, fill=RED, width=0)
+        c.create_text(w / 2 + 42, 51, text="Gider", fill=MUTED, font=FONT, anchor="w")
+
+        if not aylar:
+            c.create_text(w / 2, h / 2, text="Henüz kayıt yok.\nSol panelden ilk kaydınızı ekleyin.",
+                          fill=MUTED, font=FONT_HEAD, justify="center")
+            return
+
+        ust, alt, kenar = 80, h - 50, 60
+        # Ölçek YALNIZCA çizilen aylara göre belirlenir; tüm veriye bakmak, uzak
+        # geçmişteki büyük bir ay yüzünden seçili aralığın çubuklarını birkaç
+        # piksele indiriyordu
+        maks = max(max(veriler[kod]) for kod in aylar) or 1
+        alan_w = (w - 2 * kenar) / len(aylar)
+        bar_w = min(44, alan_w / 3)
+
+        # yatay kılavuz çizgileri
+        for oran in (0.25, 0.5, 0.75, 1.0):
+            y = alt - (alt - ust) * oran
+            c.create_line(kenar, y, w - kenar, y, fill=SURF2, dash=(2, 4))
+            c.create_text(kenar - 8, y, text=para(maks * oran), fill=MUTED,
+                          font=("Segoe UI", 8), anchor="e")
+        c.create_line(kenar, alt, w - kenar, alt, fill=SURF2)
+
+        cok = len(aylar) > 7  # kalabalıkta kısa etiket ve rakam gösterme
+        for i, kod in enumerate(aylar):
+            merkez = kenar + alan_w * (i + 0.5)
+            g, gd = veriler[kod]
+            for j, (deger, renk) in enumerate(((g, GREEN), (gd, RED))):
+                x0 = merkez - bar_w - 3 + j * (bar_w + 6)
+                yb = alt - (alt - ust) * (deger / maks)
+                if deger > 0:
+                    c.create_rectangle(x0, yb, x0 + bar_w, alt, fill=renk, width=0)
+                    if not cok:
+                        c.create_text(x0 + bar_w / 2, yb - 10, text=para(deger),
+                                      fill=renk, font=("Segoe UI", 8, "bold"))
+            y2, a2 = kod.split("-")
+            etiket = (f"{AYLAR[int(a2) - 1][:3]} {y2[2:]}" if cok
+                      else self._ay_adi(kod))
+            c.create_text(merkez, alt + 16, text=etiket, fill=MUTED,
+                          font=("Segoe UI", 8) if cok else FONT)
+
+    # ------------------------------------------------------------ Excel
+    def excel_aktar(self):
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Font as XFont, PatternFill, Alignment
+        except ImportError:
+            messagebox.showerror("Eksik Bileşen", "Excel aktarımı için openpyxl gerekli.")
+            return
+
+        sql, p = self._filtreli_sorgu()
+        satirlar = self.db.execute(sql, p).fetchall()
+        if not satirlar:
+            messagebox.showinfo("Kayıt Yok", "Aktarılacak kayıt bulunamadı.")
+            return
+
+        dosya = filedialog.asksaveasfilename(
+            defaultextension=".xlsx", filetypes=[("Excel Dosyası", "*.xlsx")],
+            initialfile=f"gelir_gider_{date.today().strftime('%Y_%m_%d')}.xlsx")
+        if not dosya:
+            return
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Gelir Gider"
+        basliklar = ["Tarih", "Tür", "Kategori", "Açıklama", "Tutar (₺)"]
+        ws.append(basliklar)
+        dolgu = PatternFill("solid", fgColor="4472C4")
+        for hucre in ws[1]:
+            hucre.font = XFont(bold=True, color="FFFFFF")
+            hucre.fill = dolgu
+            hucre.alignment = Alignment(horizontal="center")
+
+        gelir = gider = 0.0
+        for _, tarih, tur, kat, acik, tutar in satirlar:
+            if tur == "Gelir":
+                gelir += tutar
+            else:
+                gider += tutar
+            ws.append([datetime.fromisoformat(tarih).strftime("%d.%m.%Y"),
+                       tur, kat, acik, tutar if tur == "Gelir" else -tutar])
+
+        ws.append([])
+        for ad, deger in (("Toplam Gelir", gelir), ("Toplam Gider", -gider),
+                          ("Bakiye", gelir - gider)):
+            ws.append(["", "", "", ad, deger])
+            ws[ws.max_row][3].font = XFont(bold=True)
+            ws[ws.max_row][4].font = XFont(bold=True)
+
+        for kolon, gen in zip("ABCDE", (12, 10, 18, 40, 16)):
+            ws.column_dimensions[kolon].width = gen
+        for satir in ws.iter_rows(min_row=2, min_col=5, max_col=5):
+            satir[0].number_format = '#,##0.00 "₺"'
+
+        try:
+            wb.save(dosya)
+        except PermissionError:
+            messagebox.showerror("Kaydedilemedi",
+                                 "Dosya açık görünüyor. Lütfen kapatıp tekrar deneyin.")
+            return
+        messagebox.showinfo("Tamamlandı", f"{len(satirlar)} kayıt Excel'e aktarıldı:\n{dosya}")
+
+
+if __name__ == "__main__":
+    app = Cuzdan()
+    app.mainloop()

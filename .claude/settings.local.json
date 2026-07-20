@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__visualize__read_me",
+      "Bash(sed -i 's/app.tablo\\\\[\"cursor\"\\\\] == \"hand2\"/str\\(app.tablo[\"cursor\"]\\) == \"hand2\"/' \"/c/Users/HAYALP~1/AppData/Local/Temp/claude/C--projects-c-zdan/92c31636-7b10-4ee2-bfe1-687cdbe7cee3/scratchpad/test_single_click.py\" *)",
+      "Bash(cat > *)",
+      "Bash(PYTHONIOENCODING=utf-8 python -c \" *)",
+      "Bash(taskkill //F //IM python.exe)",
+      "Bash(python -u cuzdan.py)",
+      "Bash(tasklist)",
+      "Bash(tasklist 2>/dev/null | grep -i python || echo clean *)",
+      "Bash(PYTHONIOENCODING=utf-8 python -u cuzdan.py)"
+    ]
+  }
+}

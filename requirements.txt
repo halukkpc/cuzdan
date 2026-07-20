@@ -1,0 +1,10 @@
+# Cüzdan bağımlılıkları
+#
+# Uygulamanın kendisi yalnızca standart kütüphaneyi (tkinter, sqlite3) kullanır;
+# openpyxl sadece "Excel'e Aktar" için gerekir ve yoksa program uyarı verip
+# çalışmaya devam eder.
+
+openpyxl>=3.1        # Excel (.xlsx) aktarımı
+
+# Yalnızca derleme için:
+pyinstaller>=6.0     # exe üretimi (bkz. yap.py)

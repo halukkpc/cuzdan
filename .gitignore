@@ -4,6 +4,7 @@ dist/
 dist_setup/
 *.exe
 *.spec.bak
+version_info.txt        # yap.py üretir
 
 # Python
 __pycache__/

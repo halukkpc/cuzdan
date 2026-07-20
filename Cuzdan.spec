@@ -1,5 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
+#
+# Doğrudan çağırmak yerine "python yap.py" kullanın: sürüm bilgisini üretir,
+# testleri çalıştırır ve kurulum dosyasını da derler.
 
+import os
+
+# version_info.txt'yi yap.py üretir; yoksa exe sürüm bilgisi olmadan derlenir
+surum_bilgisi = 'version_info.txt' if os.path.exists('version_info.txt') else None
 
 a = Analysis(
     ['cuzdan.py'],
@@ -36,4 +43,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['cuzdan.ico'],
+    version=surum_bilgisi,
 )

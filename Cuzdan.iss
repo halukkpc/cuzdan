@@ -1,12 +1,21 @@
 ; Cüzdan — Inno Setup kurulum betiği
-; Derlemek için:  ISCC.exe Cuzdan.iss    (çıktı: dist_setup\CuzdanSetup-<sürüm>.exe)
+; Derlemek için:  python yap.py    (çıktı: dist_setup\CuzdanSetup-<sürüm>.exe)
+;
+; Sürüm ve exe yolu yap.py tarafından /D ile geçirilir; tek sürüm kaynağı
+; cuzdan.py içindeki SURUM sabitidir. Aşağıdaki varsayılanlar yalnızca bu
+; betik elle (ISCC Cuzdan.iss) derlendiğinde devreye girer.
 ;
 ; Kapsam: yalnızca geçerli kullanıcı (PrivilegesRequired=lowest) — yönetici
 ; şifresi istemez. Uygulama verisi zaten %APPDATA%\Cuzdan altında tutulduğu
 ; için bu kapsamla birebir uyumludur ve kaldırma sırasında SİLİNMEZ.
 
 #define AppAdi     "Cüzdan"
-#define AppSurum   "1.0.0"
+#ifndef AppSurum
+  #define AppSurum "0.0.0"
+#endif
+#ifndef ExeKaynak
+  #define ExeKaynak "dist\Cuzdan.exe"
+#endif
 #define AppExe     "Cuzdan.exe"
 
 [Setup]
@@ -27,6 +36,9 @@ OutputBaseFilename=CuzdanSetup-{#AppSurum}
 SetupIconFile=cuzdan.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppAdi}
+; Kurulum dosyasının kendi sürüm bilgisi (dosya özellikleri > Ayrıntılar)
+VersionInfoVersion={#AppSurum}
+VersionInfoProductName={#AppAdi}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -42,7 +54,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
     GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "Cuzdan.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExeKaynak}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppAdi}"; Filename: "{app}\{#AppExe}"

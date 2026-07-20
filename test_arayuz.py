@@ -243,6 +243,7 @@ class ArayuzTest(unittest.TestCase):
     def test_arama_debounce(self):
         """Arama kutusuna hızlı basınca listele() hemen çalışmamalı;
         yalnızca son 250 ms'den sonra bir kez çağrılmalı."""
+        import time
         self.satir_gir(self.bos_satir(), self.tarih, "Gider", "Market", "abc", "10")
         sayac = [0]
         eski_listele = self.app.listele
@@ -252,17 +253,114 @@ class ArayuzTest(unittest.TestCase):
             self.app.f_ara.insert("end", harf)
             self.app._arama_bekleyip_listele()
         self.assertEqual(sayac[0], 0, "debounce aktifken hemen çalışmamalı")
-        # Debounce beklemesini bitir
-        self.app.update()
-        self.app.after(300, lambda: None)
-        deadline = 0
-        while deadline < 20 and sayac[0] == 0:
+
+        # Debounce beklemesini gerçek zamanla bitir; Tk'nin bekleyen tüm after
+        # işlerini işlemesi için update() çağır (sonda kalan lambda olmasın)
+        son = time.monotonic() + 0.5
+        while time.monotonic() < son and sayac[0] == 0:
             self.app.update()
-            self.app.after(50, lambda: None)
-            self.app.update_idletasks()
-            import time; time.sleep(0.05)
-            deadline += 1
+            time.sleep(0.02)
         self.assertEqual(sayac[0], 1, "debounce sonrası tam bir çağrı olmalı")
+
+    def test_ctrl_a_ile_tum_kayitlari_sec(self):
+        """Ctrl+A tüm veri satırlarını 'hepsi' kipinde seçmeli, Delete de
+        onaydan sonra hepsini silmeli. Ctrl+Z tek adımda geri almalı."""
+        for i in range(3):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+        self.assertEqual(len(self.kayitlar()), 3)
+
+        # 'hepsi' kipi
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hepsini_sec()
+        self.assertEqual(self.app._secim_kipi, "hepsi")
+
+        # Delete: onaydan sonra hepsi silinir
+        self.diyaloglar.clear()
+        self.app._secimi_temizle()
+        self.assertEqual(len(self.kayitlar()), 0)
+        self.assertTrue(any(t == "askyesno" for t, _, _ in self.diyaloglar),
+                        "toplu silme onay istemeli")
+
+        # Tek Ctrl+Z hepsini geri getirir
+        self.app._geri_al()
+        self.assertEqual(len(self.kayitlar()), 3)
+
+    def test_cok_satirli_yapistirma(self):
+        """Excel'den kopyalanmış 3×5 blok aktif hücreden başlayıp yerleşmeli,
+        tümü tek geri alma grubu olmalı."""
+        blok = "\r\n".join([
+            f"{self.tarih}\tGider\tMarket\tekmek\t25",
+            f"{self.tarih}\tGider\tKira\ttemmuz\t12.500",
+            f"{self.tarih}\tGelir\tMaaş\t\t85.000,50",
+        ])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        k = self.kayitlar()
+        self.assertEqual(len(k), 3, k)
+        self.assertEqual(k[0][4], 25.0)
+        self.assertEqual(k[1][4], 12500.0, "binlik ayırıcı doğru yorumlanmalı")
+        self.assertEqual(k[2][4], 85000.5)
+
+        # Tek Ctrl+Z tüm bloğu geri alır
+        self.app._geri_al()
+        self.assertEqual(len(self.kayitlar()), 0)
+
+    def test_yapistirma_gecersiz_hucreyi_atlar(self):
+        """Blokta geçersiz bir tur ("Randıman") olsa bile diğerleri kaydedilir."""
+        blok = f"{self.tarih}\tRandıman\tMarket\t\t50"
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        # Geçersiz tür kaydedilmez, satır işaretli kalır
+        self.assertEqual(len(self.kayitlar()), 0)
+        self.assertIn(self.bos_satir(0), self.app._gecersiz_satirlar)
+
+    def test_kategori_yeniden_adlandirma(self):
+        """Kategori yeniden adlandırıldığında o kategoriyi kullanan tüm
+        kayıtlar da yeni ada taşınır."""
+        self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Market",
+                       "peynir", "50")
+        self.satir_gir(self.bos_satir(1), self.tarih, "Gider", "Market",
+                       "ekmek", "25")
+        self.app.kat_tur = "Gider"
+        self.app.kat_liste.selection_set("Market")
+
+        # simpledialog'u yakala: kullanıcı "Bakkal" yazmış gibi
+        import cuzdan as _c
+        _c.simpledialog.askstring = lambda *a, **kw: "Bakkal"
+        try:
+            self.app._kat_duzenle()
+        finally:
+            del _c.simpledialog.askstring
+
+        katlar = self.app._kategorileri_getir("Gider")
+        self.assertIn("Bakkal", katlar)
+        self.assertNotIn("Market", katlar)
+        # Mevcut kayıtlar da taşınmalı
+        for _, _, kat, _, _ in self.kayitlar():
+            self.assertEqual(kat, "Bakkal")
+
+    def test_yeniden_adlandirma_cakismayi_engeller(self):
+        """Var olan başka bir kategori adına dönüştürme reddedilmeli."""
+        self.app.kat_tur = "Gider"
+        self.app.kat_liste.selection_set("Market")
+        import cuzdan as _c
+        _c.simpledialog.askstring = lambda *a, **kw: "kira"  # 'Kira' zaten var
+        try:
+            self.app._kat_duzenle()
+        finally:
+            del _c.simpledialog.askstring
+        katlar = self.app._kategorileri_getir("Gider")
+        self.assertIn("Market", katlar, "çakışma olursa eski ad korunmalı")
 
     def test_diger_sekmeler_cizilir(self):
         self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")

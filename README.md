@@ -5,13 +5,14 @@ ile yazılmıştır, verisini SQLite'ta tutar ve kurulum gerektirmeden çalışa
 bir `.exe` olarak dağıtılır.
 
 Kayıt girişi Excel'e benzer: ok tuşlarıyla gezinir, hücreye yazmaya başlayınca
-düzenleme açılır, Enter alt satıra geçer, Ctrl+Z geri alır.
+düzenleme açılır, Enter alt satıra geçer, Ctrl+Z son 500 adımı geri alır,
+Ctrl+A tüm kayıtları seçer, Excel'den kopyalanmış blok tek seferde yapıştırılır.
 
 ## Özellikler
 
 - Yıl/ay sekmeleriyle gezinme, "Tüm Yıl" görünümü
-- Tür, kategori ve serbest metin araması (arama tüm kayıtlarda çalışır)
-- Özelleştirilebilir gelir/gider kategorileri
+- Tür, kategori ve serbest metin araması (arama tüm kayıtlarda çalışır, 250 ms debounce)
+- Özelleştirilebilir gelir/gider kategorileri (ekle, sil, yeniden adlandır — kayıtlar da taşınır)
 - Aylık gelir/gider grafiği ve devirli yıllık özet tablosu
 - Excel'e (.xlsx) aktarma
 - Koyu / açık tema

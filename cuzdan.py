@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.1.0"
+SURUM = "1.2.0"
 
 import os
 import sys
@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 from datetime import date, datetime
 
 # ---------------------------------------------------------------- Temalar
@@ -58,6 +58,10 @@ VARSAYILAN_KAT_SURUM = 2
 # Bozuk Türkçe metin onarımı tek seferlik bir göçtür; onarım kuralları
 # değiştiğinde bu sayı artırılır ve göç bir kez daha çalıştırılır.
 METIN_ONARIM_SURUM = 1
+
+# Ctrl+Z geçmişinin taşıyacağı en fazla adım sayısı. Her adım tek bir işlem
+# grubudur (hücre düzenleme, satır silme, çoklu yapıştırma bir grup olabilir).
+GERI_AL_SINIRI = 500
 
 # Türkçe klavye (cp1254) baytlarının Windows sistem kod sayfası (cp1252) ile
 # yanlış yorumlanması sonucu bozulan karakterler: þ→ş ð→ğ ý→ı (ve büyükleri)
@@ -309,6 +313,14 @@ class Cuzdan(tk.Tk):
             self._editoru_bitir()
         except Exception:
             pass
+        # Bekleyen debounce iptal edilmezse pencere yok olduktan sonra Tk
+        # "invalid command" istisnası atıyor
+        if getattr(self, "_arama_isi", None):
+            try:
+                self.after_cancel(self._arama_isi)
+            except Exception:
+                pass
+            self._arama_isi = None
         try:
             self.db.commit()
             self.db.close()
@@ -592,6 +604,9 @@ class Cuzdan(tk.Tk):
         # Izgaradaki gibi şeritli satırlar — uzun kategori listesinde satır takibi kolaylaşsın
         self.kat_liste.tag_configure("tek", background=SURFACE, foreground=FG)
         self.kat_liste.tag_configure("cift", background=ZEBRA, foreground=FG)
+        # Çift tıklama: yeniden adlandırma (keşfedilebilirlik için düğme de var)
+        self.kat_liste.bind("<Double-Button-1>", lambda e: self._kat_duzenle())
+        self.kat_liste.bind("<Return>", lambda e: self._kat_duzenle())
         kat_sb = ttk.Scrollbar(liste_panel.ic, orient="vertical", command=self.kat_liste.yview)
         self.kat_liste.configure(yscrollcommand=kat_sb.set)
         self.kat_liste.pack(side="left", fill="both", expand=True)
@@ -604,8 +619,10 @@ class Cuzdan(tk.Tk):
         self.e_kat.bind("<Return>", lambda e: self._kat_ekle())
         YuvarlakButon(ekle_f, text="＋", command=self._kat_ekle, bg=GREEN, fg=BTN_FG,
                      font=FONT_B, padx=10, pady=4).pack(side="left", padx=(4, 0))
+        self._btn(sol, "✎ Seçili Kategoriyi Yeniden Adlandır", self._kat_duzenle,
+                  SURFACE, FG).pack(fill="x", padx=16, pady=(8, 0))
         self._btn(sol, "🗑 Seçili Kategoriyi Sil", self._kat_sil, SURFACE, FG
-                  ).pack(fill="x", padx=16, pady=(8, 10))
+                  ).pack(fill="x", padx=16, pady=(4, 10))
 
         self._kat_tur_sec("Gider")
 
@@ -787,8 +804,9 @@ class Cuzdan(tk.Tk):
                  "başlayın ya da F2 / çift tıklama ile düzenleyin. Enter alt satıra, Tab yan "
                  "hücreye geçer. Delete temizler, Ctrl+C/V kopyalar-yapıştırır, Ctrl+Z geri alır. "
                  "Satır numarasına tıklayınca tüm satır, başlığa tıklayınca tüm sütun seçilir. "
-                 "Kaydı silmek için satır numarasına tıklayıp Delete'e basın. "
-                 "Tutarlarda nokta binlik, virgül kuruş ayırıcıdır (1.500,50).",
+                 "Kaydı silmek için satır numarasına tıklayıp Delete'e basın; "
+                 "Ctrl+A hepsini seçer. Tutarlarda nokta binlik, virgül kuruş "
+                 "ayırıcıdır (1.500,50). Excel'den blok yapıştırma desteklenir.",
                  bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
                  wraplength=900).pack(anchor="w", pady=(2, 2))
 
@@ -882,6 +900,52 @@ class Cuzdan(tk.Tk):
         self.db.commit()
         self.e_kat.delete(0, "end")
         self._kat_listesini_yenile()
+
+    def _kat_duzenle(self):
+        """Seçili kategoriyi yeniden adlandırır ve o kategoriyi kullanan tüm
+        kayıtları da yeni ada taşır. Yeni ad aynı türde başka bir kategoriyle
+        Türkçe küçük harf duyarlı olarak çakışıyorsa engellenir (aksi halde
+        UNIQUE ihlali oluşurdu)."""
+        sec = self.kat_liste.selection()
+        if not sec:
+            messagebox.showinfo(
+                "Seçim Yok",
+                "Yeniden adlandırmak için listeden bir kategori seçin.")
+            return
+        eski = sec[0]
+        yeni = simpledialog.askstring(
+            "Kategoriyi Yeniden Adlandır",
+            f"'{eski}' kategorisinin yeni adı:", initialvalue=eski, parent=self)
+        if yeni is None:
+            return
+        yeni = self._turkce_duzelt(yeni.strip())
+        if not yeni or yeni == eski:
+            return
+        # Aynı türde başka bir kategoriye (harf duyarsız) çakışıyor mu?
+        aday = tr_kucuk(yeni)
+        for mevcut in self._kategorileri_getir(self.kat_tur):
+            if mevcut != eski and tr_kucuk(mevcut) == aday:
+                messagebox.showinfo(
+                    "Zaten var",
+                    f"'{mevcut}' kategorisi bu türde zaten kayıtlı.")
+                return
+        try:
+            self.db.execute(
+                "UPDATE kategoriler SET ad=? WHERE tur=? AND ad=?",
+                (yeni, self.kat_tur, eski))
+            self.db.execute(
+                "UPDATE kayitlar SET kategori=? WHERE tur=? AND kategori=?",
+                (yeni, self.kat_tur, eski))
+        except sqlite3.IntegrityError as hata:
+            self.db.rollback()
+            messagebox.showerror(
+                "Yeniden Adlandırılamadı",
+                f"Yeniden adlandırma başarısız oldu:\n{hata}")
+            return
+        self.db.commit()
+        self._kat_listesini_yenile()
+        # Kayıtlardaki kategori değiştiği için ızgarayı ve filtreyi de tazele
+        self.yenile()
 
     def _kat_sil(self):
         sec = self.kat_liste.selection()
@@ -1227,6 +1291,10 @@ class Cuzdan(tk.Tk):
             bant = [(r, cc) for cc in range(1, len(IZGARA_KOLONLAR) + 1)]
         elif kip == "sutun":
             bant = [(rr, c) for rr in self._veri_satir_sirasi]
+        elif kip == "hepsi":
+            bant = [(rr, cc) for rr in self._veri_satir_sirasi
+                    for cc in range(1, len(IZGARA_KOLONLAR) + 1)
+                    if self.satir_dbid.get(rr) is not None]
         else:
             bant = []
         for rc in bant:
@@ -1361,6 +1429,8 @@ class Cuzdan(tk.Tk):
             self._hucre_tasi(self._sayfa_satiri(), 0)
         elif ks == "F2":
             self._hucre_ac(r, c)
+        elif ctrl and ks in ("a", "A"):
+            self._hepsini_sec()
         elif ks in ("Delete", "BackSpace"):
             self._secimi_temizle()
         elif event.char and event.char.isprintable() and not ctrl:
@@ -1402,14 +1472,28 @@ class Cuzdan(tk.Tk):
         self._kolon_genislikleri_kaydet()
 
     # ------------------------------------------------------------ Temizleme / pano / geri alma
+    def _hepsini_sec(self):
+        """Ctrl+A: geçerli filtredeki tüm veri satırlarını band olarak seçer.
+        Aktif hücre değişmez; Delete tüm kayıtları siler (onay ile)."""
+        if self._aktif_hucre is None and self._veri_satir_sirasi:
+            self._aktif_hucre = (self._veri_satir_sirasi[0], 1)
+        if self._aktif_hucre is None:
+            return
+        r, c = self._aktif_hucre
+        self._aktif_hucre_ayarla(r, c, kip="hepsi", gorunur=False)
+
     def _secimi_temizle(self):
         """Delete/BackSpace: hücre kipinde tek hücreyi, satır kipinde kaydı,
-        sütun kipinde o sütunu tüm satırlarda temizler. Tümü Ctrl+Z ile geri alınır."""
+        sütun kipinde o sütunu tüm satırlarda, 'hepsi' kipinde tüm kayıtları
+        siler (onay ile). Tümü Ctrl+Z ile geri alınır."""
         if self._aktif_hucre is None:
             return
         r, c = self._aktif_hucre
         if self._secim_kipi == "satir":
             self._kaydi_sil(r, sor=False)
+            return
+        if self._secim_kipi == "hepsi":
+            self._hepsini_sil()
             return
         hedefler = ([(rr, c) for rr in list(self._veri_satir_sirasi)]
                     if self._secim_kipi == "sutun" else [(r, c)])
@@ -1421,6 +1505,30 @@ class Cuzdan(tk.Tk):
                 self._satiri_kaydet(rr)
         self._geri_al_grup_bitir()
 
+    def _hepsini_sil(self):
+        """Ctrl+A + Delete: geçerli listedeki tüm kayıtları tek grup olarak siler.
+        Onay isteyip Ctrl+Z ile toplu geri alınabilir tek adıma çevirir."""
+        idler = [self.satir_dbid[r] for r in self._veri_satir_sirasi
+                 if self.satir_dbid.get(r) is not None]
+        if not idler:
+            return
+        if not messagebox.askyesno(
+                "Tümünü Sil",
+                f"Listedeki {len(idler)} kayıt kalıcı olarak silinsin mi?\n"
+                "(Ctrl+Z ile tek seferde geri alınabilir.)"):
+            return
+        self._geri_al_grup_basla()
+        for dbid in idler:
+            eski = self.db.execute(
+                "SELECT tarih, tur, kategori, aciklama, tutar FROM kayitlar "
+                "WHERE id=?", (dbid,)).fetchone()
+            if eski:
+                self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
+                self._geri_al_kaydet(("sil", dbid, eski, None))
+        self._geri_al_grup_bitir()
+        self.db.commit()
+        self.yenile()
+
     def _hucre_kopyala(self, event=None):
         if self._aktif_hucre is None:
             return None
@@ -1431,31 +1539,91 @@ class Cuzdan(tk.Tk):
         return "break"
 
     def _hucre_yapistir(self, event=None):
+        """Excel'den gelen N×M bloğu aktif hücreden başlayıp yerleştirir.
+
+        - Satır ayırıcı: satır sonu (\\r\\n veya \\n).
+        - Sütun ayırıcı: sekme (Excel varsayılan). Sekme yoksa tek sütundur.
+        - Aktif hücrenin altında yeterli boş satır yoksa gerektiği kadar yenisi
+          eklenir; blok ızgara sağına taşarsa fazlalık atılır.
+        - Her satır ayrı kaydedilir ama tümü tek geri alma grubudur (Ctrl+Z
+          bir kerede geri alır).
+        - Tutar sütununa "1.500" gibi bir değer geldiğinde tutar_coz'dan geçer.
+        """
         if self._aktif_hucre is None:
-            return None
+            return "break"
         try:
             pano = self.clipboard_get()
         except tk.TclError:
             return "break"
-        # Excel'den gelen çok satırlı/sekmeli içerikten yalnızca ilk hücreyi al
-        deger = self._turkce_duzelt(pano.splitlines()[0].split("\t")[0].strip()
-                                    if pano.strip() else "")
-        r, c = self._aktif_hucre
-        alan = IZGARA_KOLONLAR[c - 1][0]
-        if alan == "tutar":
-            # Panodan geleni tek doğru yerden geçir: "1.500" gibi bir değer
-            # burada da 1,50 ₺ olarak yorumlanmamalı
-            sayi = tutar_coz(deger)
-            if sayi is None or sayi <= 0:
-                return "break"
-            deger = para(sayi)
-        elif alan == "tur" and deger not in ("", "Gelir", "Gider"):
+        if not pano:
             return "break"
-        w = self.hucre.get((r, c))
-        if w:
-            w.config(text=deger)
-            self._satiri_kaydet(r)
+
+        # Windows Excel \r\n ile ayırır; splitlines her ikisini de doğru böler
+        satirlar = pano.splitlines()
+        while satirlar and not satirlar[-1].strip():
+            satirlar.pop()
+        if not satirlar:
+            return "break"
+        blok = [s.split("\t") for s in satirlar]
+        r0, c0 = self._aktif_hucre
+        son_c = len(IZGARA_KOLONLAR)
+
+        # Aktif hücrenin altında yeterli boş satır yoksa yenisi eklensin
+        baslangic = self._satir_indeksi(r0) or 0
+        gerekli = baslangic + len(blok)
+        while len(self._veri_satir_sirasi) < gerekli:
+            self._veri_satiri_yap(self._sonraki_r, None, None, ["", "", "", "", ""])
+            self._sonraki_r += 1
+        self._satir_no_yenile()
+
+        self._geri_al_grup_basla()
+        try:
+            for dr, satir in enumerate(blok):
+                r = self._veri_satir_sirasi[baslangic + dr]
+                atilanlar = []
+                for dc, ham in enumerate(satir):
+                    c = c0 + dc
+                    if c > son_c:
+                        break
+                    deger = self._yapistir_hucre_degeri(c, ham)
+                    if deger is None:
+                        atilanlar.append(IZGARA_KOLONLAR[c - 1][1])
+                        continue
+                    w = self.hucre.get((r, c))
+                    if w:
+                        w.config(text=deger)
+                self._satiri_kaydet(r)
+                # Yeni satır + kaydetme sonrası hâlâ dbid yoksa satır eksik ya
+                # da geçersiz demektir. Kullanıcı bloğu bilinçli yapıştırdı,
+                # işareti "bekliyor" bırakmayıp hemen bildirelim.
+                if self.satir_dbid.get(r) is None:
+                    gerekce = ("Kaydedilmedi — atlanan hücreler: "
+                               + ", ".join(atilanlar)) if atilanlar else \
+                              "Kaydedilmedi — satır eksik ya da geçersiz."
+                    self._satir_gecersiz(r, gerekce)
+        finally:
+            self._geri_al_grup_bitir()
         return "break"
+
+    def _yapistir_hucre_degeri(self, c, ham):
+        """Panodan gelen tek hücreyi ilgili sütunun kabul edeceği biçime çevirir.
+        Geçersizse None döner (o hücre atlanır)."""
+        alan = IZGARA_KOLONLAR[c - 1][0]
+        deger = self._turkce_duzelt((ham or "").strip())
+        if alan == "tutar":
+            if not deger:
+                return ""
+            sayi = tutar_coz(deger)
+            return para(sayi) if sayi is not None and sayi > 0 else None
+        if alan == "tur":
+            return deger if deger in ("", "Gelir", "Gider") else None
+        if alan == "tarih" and deger:
+            # ISO tarihlerini (Excel'den kopyalayınca gelebilir) Türkçe biçime çevir
+            try:
+                return datetime.fromisoformat(deger).strftime("%d.%m.%Y")
+            except ValueError:
+                pass
+        return deger
 
     def _geri_al_grup_basla(self):
         self._geri_al_grup = []
@@ -1464,7 +1632,7 @@ class Cuzdan(tk.Tk):
         grup, self._geri_al_grup = self._geri_al_grup, None
         if grup:
             self._geri_al_yigini.append(grup)
-            del self._geri_al_yigini[:-50]  # yığını sınırla
+            del self._geri_al_yigini[:-GERI_AL_SINIRI]
 
     def _geri_al_kaydet(self, islem):
         """islem = (tur, dbid, eski_veriler, yeni_veriler). Bir grup açıksa
@@ -1473,7 +1641,7 @@ class Cuzdan(tk.Tk):
             self._geri_al_grup.append(islem)
         else:
             self._geri_al_yigini.append([islem])
-            del self._geri_al_yigini[:-50]
+            del self._geri_al_yigini[:-GERI_AL_SINIRI]
 
     def _geri_al(self, event=None):
         """Ctrl+Z: son kullanıcı işlemini (grup halinde) tersine çevirir."""

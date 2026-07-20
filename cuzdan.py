@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.3.3"
+SURUM = "1.3.4"
 
 import os
 import sys
@@ -287,10 +287,11 @@ class TakvimPopup(tk.Toplevel):
 
     def __init__(self, entry):
         super().__init__(entry.winfo_toplevel())
+        # withdraw + konumlandır + deiconify: Tk'de popup'ı doğru yerde
+        # göstermenin standart yolu. Aksi halde Windows pencereyi kendi
+        # seçtiği varsayılan konumda (ekranın sol üstünde) çiziyor.
+        self.withdraw()
         self.entry = entry
-        # NOT: overrideredirect(True) Windows'ta pencereyi bazen hiç
-        # göstermiyor (WM devre dışı olduğu için Tk pencereyi ekrana çekmiyor).
-        # Standart Toplevel + kısa başlık kullanıyoruz; kesin görünür.
         self.title("Tarih Seç")
         self.resizable(False, False)
         self.transient(entry.winfo_toplevel())
@@ -335,12 +336,14 @@ class TakvimPopup(tk.Toplevel):
         temizle_lbl.bind("<Button-1>", lambda e: self._temizle())
 
         self._ciz()
+        self.update_idletasks()  # boyutlar hesaplansın ki konum doğru olsun
         self._konumla()
+        self.deiconify()          # şimdi göster — konumu belirlendikten sonra
         self.bind("<Escape>", lambda e: self.destroy())
-        # Pencere ana pencerenin üstünde açılsın (ana pencere maximize'sa
-        # arkada kalmasın)
         self.lift()
         try:
+            # Kısa süreli topmost: ana pencere önde olsa bile üstte açılsın,
+            # sonra normal davranışa dönsün (başka pencerelere geçince arkaya alınsın)
             self.attributes("-topmost", True)
             self.after(200, lambda: self.attributes("-topmost", False))
         except tk.TclError:

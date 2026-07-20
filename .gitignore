@@ -4,7 +4,8 @@ dist/
 dist_setup/
 *.exe
 *.spec.bak
-version_info.txt        # yap.py üretir
+# yap.py üretir (satır sonu yorumu desteklenmez, kendi satırında durmalı)
+version_info.txt
 
 # Python
 __pycache__/

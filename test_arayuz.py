@@ -458,6 +458,105 @@ class ArayuzTest(unittest.TestCase):
             self.app.kat_liste.identify_row = eski_identify
             self.app._kat_menusu.tk_popup = eski_popup
 
+    # ------------------------------------------------------------ Sorgu sekmesi
+    def _sorgu_kur(self):
+        """Farklı aylara birkaç kayıt ekler ki tarih aralığı testleri anlamlı olsun.
+        Test yardımcıları arayüz üzerinden değil, doğrudan DB'ye yazar — çünkü
+        bos_satir(0) her seferinde aynı satırı döndürüp üst üste yazacaktı."""
+        bugun = self.bugun
+        for ay_geri, tur, kat, tutar in (
+                (0, "Gelir", "Maaş",   85000),
+                (1, "Gelir", "Maaş",   85000),
+                (2, "Gelir", "Maaş",   85000),
+                (6, "Gelir", "Maaş",   80000),
+                (13, "Gelir", "Maaş",  75000),   # aralık dışında (13 ay geri)
+                (0, "Gider", "Kira",   12500),
+                (0, "Gider", "Market", 2500),
+                (1, "Gider", "Market", 3000),
+        ):
+            t = self.app._ay_ekle(bugun, -ay_geri).isoformat()
+            self.app.db.execute(
+                "INSERT INTO kayitlar (tarih, tur, kategori, aciklama, tutar) "
+                "VALUES (?, ?, ?, ?, ?)", (t, tur, kat, "", float(tutar)))
+        self.app.db.commit()
+
+    def test_sorgu_son_12_ay_maas(self):
+        """En bilindik senaryo: son 12 ay maaş toplamı — 4 kayıt, 335.000 ₺."""
+        from cuzdan import para
+        self._sorgu_kur()
+        self.app._ust_sekme_sec(self.app._tab_sorgu)   # sekmeye geç, çalıştır
+        # Varsayılan aralık zaten son_12. Türü Gelir, kategoriyi Maaş yap.
+        self.app._sorgu_tur_sec("Gelir", calistirma=False)
+        self.app._sorgu_kat_degiskenleri["Maaş"].set(True)
+        self.app.sorguyu_calistir()
+
+        self.assertEqual(self.app._sorgu_kart_sayi.cget("text"), "4",
+                         "13 ay öncekini almamalı")
+        self.assertEqual(self.app._sorgu_kart_toplam.cget("text"), para(335000.0))
+
+    def test_sorgu_tutar_araligi_filtreler(self):
+        """Tutar ≥ 10.000 → yalnızca kira ve maaşlar; küçük marketler dışarıda."""
+        self._sorgu_kur()
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_min.insert(0, "10.000")
+        self.app.sorguyu_calistir()
+        # 4 maaş (12 ay içinde) + 1 kira; küçük marketler (2500, 3000) elenir
+        self.assertEqual(self.app._sorgu_kart_sayi.cget("text"), "5")
+
+    def test_sorgu_ozel_tarih_araligi(self):
+        """Özel aralık: sadece bu ayı kapsayacak dar bir pencere."""
+        self._sorgu_kur()
+        bu_ay_bas = self.bugun.replace(day=1).strftime("%d.%m.%Y")
+        bugun_str = self.bugun.strftime("%d.%m.%Y")
+
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_aralik_sec("ozel", calistirma=False)
+        self.app._sorgu_bas.delete(0, "end"); self.app._sorgu_bas.insert(0, bu_ay_bas)
+        self.app._sorgu_bit.delete(0, "end"); self.app._sorgu_bit.insert(0, bugun_str)
+        self.app.sorguyu_calistir()
+        # Bu ay: 1 maaş + 1 kira + 1 market
+        self.assertEqual(self.app._sorgu_kart_sayi.cget("text"), "3")
+
+    def test_sorgu_kaydet_yukle_sil(self):
+        """Kaydedilmiş sorguyu geri yükleyince filtreler ve sonuç geri gelir."""
+        self._sorgu_kur()
+        self.app._ust_sekme_sec(self.app._tab_sorgu)
+        self.app._sorgu_tur_sec("Gelir", calistirma=False)
+        self.app._sorgu_kat_degiskenleri["Maaş"].set(True)
+        self.app.sorguyu_calistir()
+        sayi_beklenen = self.app._sorgu_kart_sayi.cget("text")
+
+        # simpledialog'u yakala: "Aylık Maaş" adında sorgu kaydet
+        import cuzdan as _c
+        _c.simpledialog.askstring = lambda *a, **kw: "Aylık Maaş"
+        try:
+            self.app._sorgu_kaydet()
+        finally:
+            del _c.simpledialog.askstring
+
+        self.assertIn("Aylık Maaş", self.app._sorgulari_yukle())
+        self.assertIn("Aylık Maaş", list(self.app._sorgu_kayitli.cget("values")))
+
+        # Sıfırla, sonra yükle → sayı aynı olmalı
+        self.app._sorgu_sifirla()
+        self.app._sorgu_kayitli.set("Aylık Maaş")
+        self.app._sorgu_yukle()
+        self.assertEqual(self.app._sorgu_kart_sayi.cget("text"), sayi_beklenen)
+        self.assertEqual(self.app._sorgu_durum["tur"], "Gelir")
+        self.assertIn("Maaş", self.app._sorgu_durum["kategoriler"])
+
+        # Sil
+        self.app._sorgu_sil()
+        self.assertNotIn("Aylık Maaş", self.app._sorgulari_yukle())
+
+    def test_sorgu_kategori_listesi_yeni_ekleyince_tazelenir(self):
+        """Kayıtlar sekmesinde kategori eklenince Sorgu ekranındaki onay kutuları
+        listesi de güncellenir — kullanıcı iki yerde ayrı ayrı yönetmesin."""
+        self.app.kat_tur = "Gelir"
+        self.app.e_kat.insert(0, "Danışmanlık")
+        self.app._kat_ekle()
+        self.assertIn("Danışmanlık", self.app._sorgu_kat_degiskenleri)
+
     def test_diger_sekmeler_cizilir(self):
         self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "85.000")
         self.app.yil_ozet_ciz()     # hata fırlatmamalı

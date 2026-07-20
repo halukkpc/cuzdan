@@ -2,7 +2,7 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.2.1"
+SURUM = "1.3.0"
 
 import os
 import sys
@@ -565,6 +565,13 @@ class Cuzdan(tk.Tk):
 
     # ------------------------------------------------------------ Arayüz
     def _arayuz(self):
+        # Tema değişiminde eski widget referansları kalmasın: sorgu ekranı
+        # kurulmadan önce _kat_listesini_yenile çağrılırsa "bad window path"
+        # hatası oluyordu. Bu öznitelikler _sorgu_arayuzu_kur içinde tekrar
+        # oluşacak.
+        for oz in ("_sorgu_kat_frame", "_sorgu_liste", "_sorgu_kayitli"):
+            self.__dict__.pop(oz, None)
+
         # ---- Sol panel: logo, kategori yönetimi, yedek ve tema
         sol = tk.Frame(self, bg=PANEL, width=270)
         sol.pack(side="left", fill="y")
@@ -664,13 +671,14 @@ class Cuzdan(tk.Tk):
         tab_kayit = tk.Frame(sekme_konteyner, bg=BG)
         tab_yil = tk.Frame(sekme_konteyner, bg=BG)
         tab_grafik = tk.Frame(sekme_konteyner, bg=BG)
-        for f in (tab_kayit, tab_yil, tab_grafik):
+        tab_sorgu = tk.Frame(sekme_konteyner, bg=BG)
+        for f in (tab_kayit, tab_yil, tab_grafik, tab_sorgu):
             f.grid(row=0, column=0, sticky="nsew")
-        self._tab_yil, self._tab_grafik = tab_yil, tab_grafik
+        self._tab_yil, self._tab_grafik, self._tab_sorgu = tab_yil, tab_grafik, tab_sorgu
 
         self.ust_sekmeleri = {}
         for etiket, cerceve in (("Kayıtlar", tab_kayit), ("Yıllık Özet", tab_yil),
-                                ("Grafik", tab_grafik)):
+                                ("Grafik", tab_grafik), ("🔎 Sorgu", tab_sorgu)):
             b = self._sekme_dugmesi(ust_bar, etiket, lambda c=cerceve: self._ust_sekme_sec(c))
             b.pack(side="left")
             self.ust_sekmeleri[cerceve] = b
@@ -861,6 +869,9 @@ class Cuzdan(tk.Tk):
         self.grafik.pack(fill="both", expand=True, padx=10, pady=10)
         self.grafik.bind("<Configure>", lambda e: self.grafik_ciz())
 
+        # -- Sorgu (gelişmiş filtre)
+        self._sorgu_arayuzu_kur(tab_sorgu)
+
     def _kart(self, parent, baslik, renk):
         radius = 10
         k = YuvarlakPanel(parent, bg=PANEL, radius=radius)
@@ -896,6 +907,9 @@ class Cuzdan(tk.Tk):
         for i, ad in enumerate(self._kategorileri_getir(self.kat_tur)):
             self.kat_liste.insert("", "end", iid=ad, text=ad,
                                   tags=("cift" if i % 2 else "tek",))
+        # Sorgu ekranındaki kategori onay listesi de güncel kalsın
+        if hasattr(self, "_sorgu_kat_frame"):
+            self._sorgu_kategorileri_yenile()
 
     def _kat_ekle(self):
         ad = self._turkce_duzelt(self.e_kat.get().strip())
@@ -1077,6 +1091,8 @@ class Cuzdan(tk.Tk):
             self.yil_ozet_ciz()
         elif cerceve is self._tab_grafik:
             self.grafik_ciz()
+        elif cerceve is self._tab_sorgu:
+            self.sorguyu_calistir()
 
     def _ekstra_yillari_yukle(self):
         satir = self.db.execute(
@@ -2351,24 +2367,487 @@ class Cuzdan(tk.Tk):
             c.create_text(merkez, alt + 16, text=etiket, fill=MUTED,
                           font=("Segoe UI", 8) if cok else FONT)
 
+    # ------------------------------------------------------------ Sorgu
+    # Hazır tarih aralıkları: kod -> etiket. Kaydedilirken kod saklanır ki
+    # "Son 12 Ay" gibi kayan bir aralığın anlamı zamanla korunsun.
+    SORGU_ARALIKLARI = [
+        ("bu_ay",   "Bu Ay"),
+        ("son_3",   "Son 3 Ay"),
+        ("son_6",   "Son 6 Ay"),
+        ("son_12",  "Son 12 Ay"),
+        ("bu_yil",  "Bu Yıl"),
+        ("tumu",    "Tümü"),
+        ("ozel",    "Özel"),
+    ]
+
+    def _sorgu_varsayilan_durum(self):
+        """Yeni sorgu ekranı ilk açıldığında görünecek başlangıç durumu."""
+        return {
+            "aralik": "son_12",
+            "baslangic": "",   # yalnızca aralik == 'ozel' iken kullanılır
+            "bitis": "",
+            "tur": "Tümü",
+            "kategoriler": [], # boş liste = tüm kategoriler
+            "ara": "",
+            "min": "",
+            "max": "",
+        }
+
+    def _sorgu_arayuzu_kur(self, parent):
+        """Sorgu sekmesinin arayüzünü kurar. Widget'lar self._sorgu_* altına
+        yazılır ki hem sorgu çalıştırma hem de kaydet/yükle bunları okuyabilsin."""
+        self._sorgu_durum = self._sorgu_varsayilan_durum()
+        self._sorgu_aralik_dugmeleri = {}
+        self._sorgu_tur_dugmeleri = {}
+        self._sorgu_kat_degiskenleri = {}   # kategori adı -> tk.BooleanVar
+
+        # Filtre satırı 1: tarih aralığı
+        f1 = tk.Frame(parent, bg=BG)
+        f1.pack(fill="x", padx=14, pady=(14, 6))
+        tk.Label(f1, text="Tarih:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left", padx=(0, 8))
+        for kod, etiket in self.SORGU_ARALIKLARI:
+            b = YuvarlakButon(f1, text=etiket, font=FONT, padx=10, pady=4,
+                              bg=SURFACE, fg=MUTED, activebackground=SURF2,
+                              activeforeground=FG, border=SURF2,
+                              command=lambda k=kod: self._sorgu_aralik_sec(k))
+            b.pack(side="left", padx=(0, 4))
+            self._sorgu_aralik_dugmeleri[kod] = b
+
+        # Özel aralık kutuları: yalnızca "Özel" seçiliyken etkinleşir
+        ozel_f = tk.Frame(parent, bg=BG)
+        ozel_f.pack(fill="x", padx=14, pady=(0, 8))
+        tk.Label(ozel_f, text="", bg=BG, width=6).pack(side="left")  # hizalama
+        self._sorgu_bas = self._entry(ozel_f, width=12)
+        self._sorgu_bas.pack(side="left", padx=(0, 4), ipady=2)
+        tk.Label(ozel_f, text="—", bg=BG, fg=MUTED).pack(side="left", padx=4)
+        self._sorgu_bit = self._entry(ozel_f, width=12)
+        self._sorgu_bit.pack(side="left", ipady=2)
+        tk.Label(ozel_f, text="GG.AA.YYYY", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left", padx=(8, 0))
+        for e in (self._sorgu_bas, self._sorgu_bit):
+            e.bind("<Return>", lambda ev: self.sorguyu_calistir())
+
+        # Filtre satırı 2: tür + arama + tutar aralığı
+        f2 = tk.Frame(parent, bg=BG)
+        f2.pack(fill="x", padx=14, pady=(4, 8))
+        tk.Label(f2, text="Tür:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left", padx=(0, 8))
+        for et, renk in (("Tümü", BLUE), ("Gelir", GREEN), ("Gider", RED)):
+            b = YuvarlakButon(f2, text=et, font=FONT_B, padx=14, pady=4,
+                              bg=SURFACE, fg=MUTED, activebackground=SURF2,
+                              activeforeground=FG, border=SURF2,
+                              command=lambda t=et: self._sorgu_tur_sec(t))
+            b.pack(side="left", padx=(0, 4))
+            self._sorgu_tur_dugmeleri[et] = b
+
+        tk.Label(f2, text="   Ara:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self._sorgu_ara = self._entry(f2, width=18)
+        self._sorgu_ara.pack(side="left", padx=(6, 12), ipady=2)
+        self._sorgu_ara.bind("<Return>", lambda e: self.sorguyu_calistir())
+
+        tk.Label(f2, text="Tutar ≥", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self._sorgu_min = self._entry(f2, width=10)
+        self._sorgu_min.pack(side="left", padx=(4, 8), ipady=2)
+        tk.Label(f2, text="≤", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
+        self._sorgu_max = self._entry(f2, width=10)
+        self._sorgu_max.pack(side="left", padx=(4, 0), ipady=2)
+        for e in (self._sorgu_min, self._sorgu_max):
+            e.bind("<Return>", lambda ev: self.sorguyu_calistir())
+
+        # Filtre satırı 3: kategoriler (çoklu) + kaydedilmiş sorgular
+        f3 = tk.Frame(parent, bg=BG)
+        f3.pack(fill="x", padx=14, pady=(0, 8))
+        sol = tk.Frame(f3, bg=BG)
+        sol.pack(side="left", fill="x", expand=True)
+        tk.Label(sol, text="Kategoriler:", bg=BG, fg=MUTED, font=FONT_B).pack(
+            side="left", padx=(0, 8))
+        # Kategori onay kutuları listesi — kaydırılabilir bir çerçevede
+        kat_dis = YuvarlakPanel(sol, bg=SURFACE, radius=6)
+        kat_dis.pack(side="left", fill="x", expand=True, ipady=2)
+        self._sorgu_kat_frame = tk.Frame(kat_dis.ic, bg=SURFACE)
+        self._sorgu_kat_frame.pack(fill="both", expand=True, padx=6, pady=4)
+        tk.Label(sol, text="  (boş = tümü)", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left")
+
+        # Kaydedilmiş sorgular
+        sag = tk.Frame(f3, bg=BG)
+        sag.pack(side="right")
+        tk.Label(sag, text="Kayıtlı:", bg=BG, fg=MUTED, font=FONT_B).pack(
+            side="left", padx=(12, 6))
+        self._sorgu_kayitli = ttk.Combobox(sag, state="readonly", width=18, font=FONT)
+        self._sorgu_kayitli.pack(side="left")
+        self._sorgu_kayitli.bind("<<ComboboxSelected>>",
+                                 lambda e: self._sorgu_yukle())
+        YuvarlakButon(sag, text="💾", command=self._sorgu_kaydet, bg=SURFACE, fg=FG,
+                     font=FONT_B, padx=8, pady=3, border=SURF2).pack(side="left", padx=(4, 0))
+        YuvarlakButon(sag, text="✕", command=self._sorgu_sil, bg=SURFACE, fg=FG,
+                     font=FONT_B, padx=8, pady=3, border=SURF2).pack(side="left", padx=(2, 0))
+
+        # Uygula / Sıfırla / Excel
+        f4 = tk.Frame(parent, bg=BG)
+        f4.pack(fill="x", padx=14, pady=(0, 10))
+        self._btn(f4, "Uygula", self.sorguyu_calistir, BLUE).pack(side="left")
+        self._btn(f4, "Sıfırla", self._sorgu_sifirla, SURFACE, FG).pack(
+            side="left", padx=(6, 0))
+        self._btn(f4, "📊 Excel'e Aktar", self._sorgu_excel_aktar,
+                  SURFACE, FG).pack(side="right")
+
+        # Özet kartları
+        kartlar = tk.Frame(parent, bg=BG)
+        kartlar.pack(fill="x", padx=14, pady=(0, 10))
+        self._sorgu_kart_toplam = self._kart(kartlar, "Toplam", BLUE)
+        self._sorgu_kart_ort = self._kart(kartlar, "Aylık Ortalama", FG)
+        self._sorgu_kart_sayi = self._kart(kartlar, "Kayıt", FG)
+        self._sorgu_kart_maks = self._kart(kartlar, "En Büyük", FG)
+
+        # Sonuç listesi
+        liste_dis = YuvarlakPanel(parent, bg=SURF2, radius=8)
+        liste_dis.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        kolonlar = ("no", "tarih", "tur", "kategori", "aciklama", "tutar")
+        self._sorgu_liste = ttk.Treeview(liste_dis.ic, columns=kolonlar,
+                                         show="headings", style="Kategori.Treeview")
+        for k, baslik, gen, hiza in (
+                ("no", "#", 40, "e"),
+                ("tarih", "Tarih", 90, "center"),
+                ("tur", "Tür", 70, "center"),
+                ("kategori", "Kategori", 120, "w"),
+                ("aciklama", "Açıklama", 260, "w"),
+                ("tutar", "Tutar", 130, "e")):
+            self._sorgu_liste.heading(k, text=baslik)
+            self._sorgu_liste.column(k, width=gen, anchor=hiza, stretch=(k == "aciklama"))
+        self._sorgu_liste.tag_configure("gelir", foreground=GREEN)
+        self._sorgu_liste.tag_configure("gider", foreground=RED)
+        sb = ttk.Scrollbar(liste_dis.ic, orient="vertical",
+                           command=self._sorgu_liste.yview)
+        self._sorgu_liste.configure(yscrollcommand=sb.set)
+        self._sorgu_liste.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self._sorgu_kategorileri_yenile()
+        self._sorgu_kayitlilari_yenile()
+        self._sorgu_aralik_sec(self._sorgu_durum["aralik"], calistirma=False)
+        self._sorgu_tur_sec(self._sorgu_durum["tur"], calistirma=False)
+
+    # ---- Sorgu: küçük yardımcılar
+    def _sorgu_aralik_sec(self, kod, calistirma=True):
+        self._sorgu_durum["aralik"] = kod
+        for k, b in self._sorgu_aralik_dugmeleri.items():
+            self._dugme_boya(b, k == kod)
+        # Özel dışında tarih kutularını devre dışı gibi göster (bilgi amaçlı)
+        for e in (self._sorgu_bas, self._sorgu_bit):
+            e.config(state="normal" if kod == "ozel" else "disabled")
+        if calistirma:
+            self.sorguyu_calistir()
+
+    def _sorgu_tur_sec(self, tur, calistirma=True):
+        self._sorgu_durum["tur"] = tur
+        for et, b in self._sorgu_tur_dugmeleri.items():
+            self._dugme_boya(b, et == tur)
+        if calistirma:
+            self.sorguyu_calistir()
+
+    def _sorgu_kategorileri_yenile(self):
+        """Kategori onay kutularını veritabanındaki güncel listeyle yeniden kur."""
+        onceden_secili = {ad for ad, dv in self._sorgu_kat_degiskenleri.items()
+                          if dv.get()}
+        for w in self._sorgu_kat_frame.winfo_children():
+            w.destroy()
+        self._sorgu_kat_degiskenleri.clear()
+        katlar = ([r[0] for r in self.db.execute(
+            "SELECT ad FROM kategoriler WHERE tur='Gelir' ORDER BY ad")] +
+                  [r[0] for r in self.db.execute(
+            "SELECT ad FROM kategoriler WHERE tur='Gider' ORDER BY ad")])
+        # Yinelenen adı bir kez göster (kategoriler_tablosunda Gelir/Gider için
+        # aynı ad olabilir; buradaki filtre AD üzerinden çalışır)
+        gorulen = set()
+        for ad in katlar:
+            if ad in gorulen:
+                continue
+            gorulen.add(ad)
+            dv = tk.BooleanVar(value=ad in onceden_secili)
+            cb = tk.Checkbutton(self._sorgu_kat_frame, text=ad, variable=dv,
+                                bg=SURFACE, fg=FG, selectcolor=SURF2,
+                                activebackground=SURFACE, activeforeground=FG,
+                                font=FONT, bd=0, highlightthickness=0,
+                                command=self.sorguyu_calistir)
+            cb.pack(side="left", padx=(0, 8))
+            self._sorgu_kat_degiskenleri[ad] = dv
+
+    def _sorgu_sifirla(self):
+        self._sorgu_durum = self._sorgu_varsayilan_durum()
+        self._sorgu_aralik_sec("son_12", calistirma=False)
+        self._sorgu_tur_sec("Tümü", calistirma=False)
+        for e in (self._sorgu_ara, self._sorgu_min, self._sorgu_max,
+                  self._sorgu_bas, self._sorgu_bit):
+            e.config(state="normal")
+            e.delete(0, "end")
+        self._sorgu_bas.config(state="disabled")
+        self._sorgu_bit.config(state="disabled")
+        for dv in self._sorgu_kat_degiskenleri.values():
+            dv.set(False)
+        self.sorguyu_calistir()
+
+    def _sorgu_durumu_topla(self):
+        """Widget'lardaki güncel değerleri sözlüğe topla (kaydetmek/çalıştırmak için)."""
+        d = dict(self._sorgu_durum)
+        d["ara"] = self._sorgu_ara.get().strip()
+        d["min"] = self._sorgu_min.get().strip()
+        d["max"] = self._sorgu_max.get().strip()
+        if d["aralik"] == "ozel":
+            d["baslangic"] = self._sorgu_bas.get().strip()
+            d["bitis"] = self._sorgu_bit.get().strip()
+        d["kategoriler"] = [ad for ad, dv in self._sorgu_kat_degiskenleri.items()
+                            if dv.get()]
+        return d
+
+    @staticmethod
+    def _sorgu_aralik_tarih(kod, bugun=None, baslangic="", bitis=""):
+        """Aralık kodunu (baslangic_iso, bitis_iso) çiftine çevirir. Boş = sınırsız."""
+        bugun = bugun or date.today()
+        if kod == "bu_ay":
+            return (date(bugun.year, bugun.month, 1).isoformat(), bugun.isoformat())
+        if kod == "son_3":
+            return (Cuzdan._ay_ekle(bugun, -3).isoformat(), bugun.isoformat())
+        if kod == "son_6":
+            return (Cuzdan._ay_ekle(bugun, -6).isoformat(), bugun.isoformat())
+        if kod == "son_12":
+            return (Cuzdan._ay_ekle(bugun, -12).isoformat(), bugun.isoformat())
+        if kod == "bu_yil":
+            return (date(bugun.year, 1, 1).isoformat(), bugun.isoformat())
+        if kod == "ozel":
+            def cevir(m):
+                try:
+                    return datetime.strptime(m, "%d.%m.%Y").date().isoformat()
+                except (ValueError, TypeError):
+                    return ""
+            return (cevir(baslangic), cevir(bitis))
+        return ("", "")  # tumu
+
+    @staticmethod
+    def _ay_ekle(d, delta):
+        """d'ye delta ay ekler (delta negatif olabilir); gün taşarsa ay sonuna kırpılır."""
+        toplam = d.year * 12 + (d.month - 1) + delta
+        yil, ay = divmod(toplam, 12)
+        ay += 1
+        # Ayın son gününü aşan bir gün varsa kırp (28/29/30/31)
+        import calendar
+        son = calendar.monthrange(yil, ay)[1]
+        return date(yil, ay, min(d.day, son))
+
+    def _sorgu_sql(self, d):
+        """Sorgu sözlüğünden (id, tarih, tur, kategori, aciklama, tutar) döndüren
+        parametreli SQL üretir."""
+        sql = ("SELECT id, tarih, tur, kategori, aciklama, tutar FROM kayitlar "
+               "WHERE 1=1")
+        p = []
+        bas, bit = self._sorgu_aralik_tarih(
+            d["aralik"], baslangic=d.get("baslangic", ""), bitis=d.get("bitis", ""))
+        if bas:
+            sql += " AND tarih >= ?"
+            p.append(bas)
+        if bit:
+            sql += " AND tarih <= ?"
+            p.append(bit)
+        if d["tur"] in ("Gelir", "Gider"):
+            sql += " AND tur = ?"
+            p.append(d["tur"])
+        if d["kategoriler"]:
+            isaretler = ",".join("?" * len(d["kategoriler"]))
+            sql += f" AND kategori IN ({isaretler})"
+            p += d["kategoriler"]
+        ara = self._turkce_duzelt(d.get("ara", "").strip())
+        if ara:
+            sql += " AND (trkucuk(aciklama) LIKE ? OR trkucuk(kategori) LIKE ?)"
+            kalip = f"%{tr_kucuk(ara)}%"
+            p += [kalip, kalip]
+        for anahtar, karsi in (("min", ">="), ("max", "<=")):
+            sayi = tutar_coz(d.get(anahtar, ""))
+            if sayi is not None:
+                sql += f" AND tutar {karsi} ?"
+                p.append(sayi)
+        sql += " ORDER BY tarih DESC, id DESC"
+        return sql, p
+
+    def sorguyu_calistir(self):
+        """Filtreleri çalıştırıp sonuç listesini ve özet kartlarını günceller."""
+        if not hasattr(self, "_sorgu_liste"):
+            return  # arayüz henüz kurulmamış
+        d = self._sorgu_durumu_topla()
+        self._sorgu_durum = d
+        sql, p = self._sorgu_sql(d)
+        satirlar = self.db.execute(sql, p).fetchall()
+
+        # Listeyi doldur
+        self._sorgu_liste.delete(*self._sorgu_liste.get_children())
+        toplam_gelir = toplam_gider = 0.0
+        en_buyuk = 0.0
+        for i, (kid, tarih, tur, kat, acik, tutar) in enumerate(satirlar, start=1):
+            if tur == "Gelir":
+                toplam_gelir += tutar
+            else:
+                toplam_gider += tutar
+            en_buyuk = max(en_buyuk, tutar)
+            isaret = "+" if tur == "Gelir" else "−"
+            self._sorgu_liste.insert("", "end", iid=str(kid), values=(
+                i, datetime.fromisoformat(tarih).strftime("%d.%m.%Y"),
+                tur, kat, acik or "", f"{isaret}{para(tutar)}"),
+                tags=("gelir" if tur == "Gelir" else "gider",))
+
+        # Özet kartları — "Toplam" = filtre türüne göre net (Gelir-Gider),
+        # yalnız tür Gelir/Gider seçiliyse tek yönlü mutlak toplam.
+        if d["tur"] == "Gelir":
+            net, renk = toplam_gelir, GREEN
+        elif d["tur"] == "Gider":
+            net, renk = toplam_gider, RED
+        else:
+            net = toplam_gelir - toplam_gider
+            renk = GREEN if net >= 0 else RED
+        self._sorgu_kart_toplam.config(text=para(net), fg=renk)
+
+        # Aylık ortalama: aralığın kaç ayı kapsadığına göre
+        bas, bit = self._sorgu_aralik_tarih(
+            d["aralik"], baslangic=d.get("baslangic", ""), bitis=d.get("bitis", ""))
+        ay_sayisi = self._sorgu_ay_sayisi(bas, bit, satirlar)
+        ort = (abs(net) / ay_sayisi) if ay_sayisi else 0.0
+        self._sorgu_kart_ort.config(text=para(ort))
+        self._sorgu_kart_sayi.config(text=str(len(satirlar)))
+        self._sorgu_kart_maks.config(text=para(en_buyuk) if satirlar else "0,00 ₺")
+
+    @staticmethod
+    def _sorgu_ay_sayisi(bas_iso, bit_iso, satirlar):
+        """Aralığın kapsadığı ay sayısı (>=1). Aralık boşsa satırların uç
+        tarihlerinden hesaplanır; onlar da yoksa 1."""
+        try:
+            if bas_iso and bit_iso:
+                b = date.fromisoformat(bas_iso)
+                e = date.fromisoformat(bit_iso)
+            elif satirlar:
+                tarihler = sorted(date.fromisoformat(r[1]) for r in satirlar)
+                b, e = tarihler[0], tarihler[-1]
+            else:
+                return 1
+        except ValueError:
+            return 1
+        return max(1, (e.year - b.year) * 12 + (e.month - b.month) + 1)
+
+    # ---- Sorgu: kaydetme / yükleme
+    def _sorgulari_yukle(self):
+        satir = self.db.execute(
+            "SELECT deger FROM ayarlar WHERE anahtar='kayitli_sorgular'").fetchone()
+        if not satir or not satir[0]:
+            return {}
+        import json
+        try:
+            veri = json.loads(satir[0])
+            return veri if isinstance(veri, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+
+    def _sorgulari_kaydet(self, sorgular):
+        import json
+        self.db.execute("INSERT OR REPLACE INTO ayarlar (anahtar, deger) "
+                        "VALUES ('kayitli_sorgular', ?)",
+                        (json.dumps(sorgular, ensure_ascii=False),))
+        self.db.commit()
+
+    def _sorgu_kayitlilari_yenile(self):
+        adlar = sorted(self._sorgulari_yukle().keys(), key=tr_kucuk)
+        self._sorgu_kayitli.config(values=adlar)
+        if not adlar:
+            self._sorgu_kayitli.set("")
+
+    def _sorgu_kaydet(self):
+        from tkinter import simpledialog
+        ad = simpledialog.askstring("Sorguyu Kaydet",
+                                    "Bu sorguya ad ver:", parent=self)
+        if not ad:
+            return
+        ad = ad.strip()
+        if not ad:
+            return
+        sorgular = self._sorgulari_yukle()
+        if ad in sorgular and not messagebox.askyesno(
+                "Üzerine Yaz", f"'{ad}' adında bir sorgu zaten var. Üzerine yazılsın mı?"):
+            return
+        sorgular[ad] = self._sorgu_durumu_topla()
+        self._sorgulari_kaydet(sorgular)
+        self._sorgu_kayitlilari_yenile()
+        self._sorgu_kayitli.set(ad)
+        messagebox.showinfo("Kaydedildi", f"'{ad}' sorgusu kaydedildi.")
+
+    def _sorgu_yukle(self):
+        ad = self._sorgu_kayitli.get()
+        if not ad:
+            return
+        d = self._sorgulari_yukle().get(ad)
+        if not d:
+            return
+        # Durumu tazele, arayüzü yansıt
+        varsayilan = self._sorgu_varsayilan_durum()
+        varsayilan.update(d)
+        self._sorgu_durum = varsayilan
+
+        self._sorgu_aralik_sec(varsayilan["aralik"], calistirma=False)
+        self._sorgu_tur_sec(varsayilan["tur"], calistirma=False)
+        for e, v in ((self._sorgu_ara, varsayilan.get("ara", "")),
+                     (self._sorgu_min, varsayilan.get("min", "")),
+                     (self._sorgu_max, varsayilan.get("max", ""))):
+            e.delete(0, "end")
+            e.insert(0, v)
+        for e, v in ((self._sorgu_bas, varsayilan.get("baslangic", "")),
+                     (self._sorgu_bit, varsayilan.get("bitis", ""))):
+            e.config(state="normal")
+            e.delete(0, "end")
+            e.insert(0, v)
+        if varsayilan["aralik"] != "ozel":
+            self._sorgu_bas.config(state="disabled")
+            self._sorgu_bit.config(state="disabled")
+        seci = set(varsayilan.get("kategoriler") or [])
+        for ad2, dv in self._sorgu_kat_degiskenleri.items():
+            dv.set(ad2 in seci)
+        self.sorguyu_calistir()
+
+    def _sorgu_sil(self):
+        ad = self._sorgu_kayitli.get()
+        if not ad:
+            return
+        if not messagebox.askyesno("Sorguyu Sil",
+                                   f"'{ad}' kayıtlı sorgusu silinsin mi?"):
+            return
+        sorgular = self._sorgulari_yukle()
+        sorgular.pop(ad, None)
+        self._sorgulari_kaydet(sorgular)
+        self._sorgu_kayitli.set("")
+        self._sorgu_kayitlilari_yenile()
+
+    def _sorgu_excel_aktar(self):
+        """Sorgu sonucunu Excel'e aktarır — excel_aktar ile aynı biçim, ama
+        seçim filtreli sorgu üzerinden çalışır."""
+        d = self._sorgu_durumu_topla()
+        sql, p = self._sorgu_sql(d)
+        self._excel_yaz(self.db.execute(sql, p).fetchall(),
+                        oneri_ad=f"sorgu_{date.today().strftime('%Y_%m_%d')}.xlsx")
+
     # ------------------------------------------------------------ Excel
     def excel_aktar(self):
+        sql, p = self._filtreli_sorgu()
+        self._excel_yaz(self.db.execute(sql, p).fetchall(),
+                        oneri_ad=f"gelir_gider_{date.today().strftime('%Y_%m_%d')}.xlsx")
+
+    def _excel_yaz(self, satirlar, oneri_ad):
+        """Verilen kayıt satırlarını Excel'e yazar. Hem 'Kayıtlar' sekmesinin
+        Excel aktarımı, hem de Sorgu sekmesinin Excel aktarımı bunu kullanır."""
         try:
             from openpyxl import Workbook
             from openpyxl.styles import Font as XFont, PatternFill, Alignment
         except ImportError:
             messagebox.showerror("Eksik Bileşen", "Excel aktarımı için openpyxl gerekli.")
             return
-
-        sql, p = self._filtreli_sorgu()
-        satirlar = self.db.execute(sql, p).fetchall()
         if not satirlar:
             messagebox.showinfo("Kayıt Yok", "Aktarılacak kayıt bulunamadı.")
             return
-
         dosya = filedialog.asksaveasfilename(
             defaultextension=".xlsx", filetypes=[("Excel Dosyası", "*.xlsx")],
-            initialfile=f"gelir_gider_{date.today().strftime('%Y_%m_%d')}.xlsx")
+            initialfile=oneri_ad)
         if not dosya:
             return
 
@@ -2393,8 +2872,6 @@ class Cuzdan(tk.Tk):
                        tur, kat, acik, tutar if tur == "Gelir" else -tutar])
 
         ws.append([])
-        # Toplamlar POZİTİF yazılır (Excel'de "Toplam Gider -5.000" görmek
-        # kafa karıştırıcıydı; işaret sütun başlığında zaten belli)
         for ad, deger in (("Toplam Gelir", gelir), ("Toplam Gider", gider),
                           ("Bakiye", gelir - gider)):
             ws.append(["", "", "", ad, deger])

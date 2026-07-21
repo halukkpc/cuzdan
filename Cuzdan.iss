@@ -25,7 +25,9 @@ AppId={{7C4B1E92-3A6D-4F58-9B21-0E5D8A4C6F13}
 AppName={#AppAdi}
 AppVersion={#AppSurum}
 AppVerName={#AppAdi} {#AppSurum}
-DefaultDirName={autopf}\Cuzdan
+; Kurulum masaüstüne yapılır — kullanıcı ayarlar ekranında değiştirebilir
+; ama varsayılan hedef her kullanıcı için kendi Masaüstü'dür (per-user).
+DefaultDirName={autodesktop}\Cuzdan
 DefaultGroupName={#AppAdi}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -49,17 +51,15 @@ AllowNoIcons=yes
 [Languages]
 Name: "turkce"; MessagesFile: "compiler:Languages\Turkish.isl"
 
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
-    GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-
 [Files]
 Source: "{#ExeKaynak}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 
+; Uygulama zaten Masaüstü\Cuzdan\Cuzdan.exe olarak masaüstünde durduğu için
+; ayrıca masaüstüne kısayol (.lnk) BIRAKMIYORUZ — istenmeyen "ikinci dosya"
+; buydu. Başlat menüsü grubu kaldırma erişimi için kalıyor.
 [Icons]
 Name: "{group}\{#AppAdi}"; Filename: "{app}\{#AppExe}"
 Name: "{group}\{cm:UninstallProgram,{#AppAdi}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppAdi}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppAdi}}"; \

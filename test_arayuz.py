@@ -286,6 +286,244 @@ class ArayuzTest(unittest.TestCase):
         self.app._geri_al()
         self.assertEqual(len(self.kayitlar()), 3)
 
+    def test_kaydedilmeyen_temizlik_alakasiz_islemi_geri_almaz(self):
+        """Hücreyi Delete ile temizlemek satırı geçersiz bırakırsa veritabanı
+        değişmez; Ctrl+Z bu temizliği (görüntüyü) geri getirmeli, bir ÖNCEKİ
+        alakasız işlemi geri almamalı."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "ekmek", "25")
+        # Alakasız ikinci işlem: tutarı güncelle (geri alma yığınına girer)
+        self.yaz(r, 5, "40")
+        self.app._satiri_kaydet(r)
+        self.assertEqual(self.kayitlar()[0][4], 40.0)
+
+        # Tarih hücresini temizle: satır geçersiz kalır, veritabanı değişmez
+        self.app._aktif_hucre_ayarla(r, 1)
+        self.app._secimi_temizle()
+        self.assertEqual(self.app.hucre[(r, 1)].cget("text"), "")
+        self.assertIn(r, self.app._gecersiz_satirlar)
+        self.assertEqual(self.kayitlar()[0][4], 40.0)
+
+        # İlk Ctrl+Z: yalnızca görüntü tazelenir, tutar 40 KALMALI
+        self.app._geri_al()
+        self.assertEqual(self.kayitlar()[0][4], 40.0,
+                         "Ctrl+Z alakasız güncellemeyi geri almamalı")
+        self.assertEqual(self.app.hucre[(self.bos_satir(0), 1)].cget("text"),
+                         self.tarih, "temizlenen hücre DB'deki haliyle dönmeli")
+
+        # İkinci Ctrl+Z artık gerçekten tutar güncellemesini geri alır
+        self.app._geri_al()
+        self.assertEqual(self.kayitlar()[0][4], 25.0)
+
+    def test_kayitli_satiri_bozan_duzenleme_ctrl_z(self):
+        """Kayıtlı satırın tarihini 'hatalı' yapmak veritabanını değiştirmez;
+        Ctrl+Z bu bozuk düzenlemeyi (görüntüyü) geri almalı, önceki alakasız
+        tutar güncellemesini değil."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "", "25")
+        self.yaz(r, 5, "40")
+        self.app._satiri_kaydet(r)          # alakasız işlem (yığına girer)
+        self.yaz(r, 1, "hatalı")
+        self.app._satiri_kaydet(r)          # satırı bozan düzenleme
+
+        self.app._geri_al()
+        self.assertEqual(self.kayitlar()[0][4], 40.0,
+                         "Ctrl+Z tutar güncellemesini geri almamalıydı")
+        self.assertEqual(self.app.hucre[(self.bos_satir(0), 1)].cget("text"),
+                         self.tarih, "bozuk tarih DB'deki haliyle dönmeli")
+        self.app._geri_al()                 # şimdi sıra tutar güncellemesinde
+        self.assertEqual(self.kayitlar()[0][4], 25.0)
+
+    def test_gecersiz_yapistirma_sonrasi_ctrl_z(self):
+        """Hiçbir satırı kaydedilemeyen yapıştırma bile bir geri alma adımı
+        oluşturmalı — Ctrl+Z önceki alakasız işlemi geri almamalı."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "", "25")
+
+        self.app.clipboard_clear()
+        self.app.clipboard_append("bozuk-tarih\tGider\tMarket\t\t50")
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(1), 1)
+        self.app._hucre_yapistir()
+        self.assertEqual(len(self.kayitlar()), 1, "yapıştırılan kaydedilememeli")
+
+        self.app._geri_al()
+        self.assertEqual(len(self.kayitlar()), 1,
+                         "Ctrl+Z ilk kaydı silmemeli (alakasız işlem)")
+
+    def test_arama_tussuz_degisiklikte_de_tetiklenir(self):
+        """Arama kutusuna tuş olayı üretmeden yazılan metin (fare ile
+        yapıştırmanın eşdeğeri) de listeyi tazelemeli — tetikleyici artık
+        KeyRelease değil StringVar izlemesi."""
+        self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Market",
+                       "ekmek", "25")
+        self.satir_gir(self.bos_satir(1), self.tarih, "Gider", "Kira",
+                       "temmuz", "100")
+
+        self.app.f_ara.insert(0, "ekmek")   # KeyRelease üretmez
+        self.assertIsNotNone(self.app._arama_isi,
+                             "tuşsuz değişiklik debounce kurmalı")
+        self.app.after_cancel(self.app._arama_isi)   # 250 ms bekleme yerine
+        self.app._arama_simdi_listele()              # hemen çalıştır
+
+        gorunen = [rr for rr in self.app._veri_satir_sirasi
+                   if self.app.satir_dbid.get(rr) is not None]
+        self.assertEqual(len(gorunen), 1, "yalnızca 'ekmek' kaydı kalmalı")
+
+    def test_ctrl_c_satir_kipinde_tum_satiri_kopyalar(self):
+        """Satır numarasına tıklayıp Ctrl+C: tüm satır sekmeli kopyalanmalı,
+        tur hücresindeki görsel ok (▾) panoya taşınmamalı."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "ekmek", "25")
+        self.app._aktif_hucre_ayarla(r, 1, kip="satir")
+        self.app._hucre_kopyala()
+        self.assertEqual(self.app.clipboard_get().split("\t"),
+                         [self.tarih, "Gider", "Market", "ekmek", "−25,00 ₺"])
+
+    def test_ctrl_c_hepsi_kipinde_bos_satirlari_atlar(self):
+        """Ctrl+A + Ctrl+C: tüm kayıtlar kopyalanır, ızgara sonundaki boş
+        dolgu satırları panoya girmez; çıktı yapıştırmayla geri okunabilir."""
+        for i in range(2):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hepsini_sec()
+        self.app._hucre_kopyala()
+        satirlar = self.app.clipboard_get().splitlines()
+        self.assertEqual(len(satirlar), 2)
+        for s in satirlar:
+            self.assertEqual(len(s.split("\t")), 5)
+
+    def test_yedek_disa_aktarma(self):
+        """⬇ Dışa Aktar: güncel veritabanının kayıtlarını içeren geçerli bir
+        kopya kullanıcının seçtiği yola yazılmalı."""
+        import cuzdan as _c
+        import sqlite3
+        self.satir_gir(self.bos_satir(), self.tarih, "Gider", "Market",
+                       "ekmek", "25")
+
+        hedef = os.path.join(self.gecici, "disa.db")
+        eski_fd = _c.filedialog
+
+        class SahteDosyaDiyalogu:
+            @staticmethod
+            def asksaveasfilename(**kw):
+                return hedef
+
+        _c.filedialog = SahteDosyaDiyalogu
+        try:
+            self.app._yedek_disa_aktar()
+        finally:
+            _c.filedialog = eski_fd
+
+        self.assertTrue(os.path.exists(hedef), "yedek dosyası oluşmalı")
+        kopya = sqlite3.connect(hedef)
+        try:
+            n = kopya.execute("SELECT COUNT(*) FROM kayitlar").fetchone()[0]
+        finally:
+            kopya.close()
+        self.assertEqual(n, 1, "kopya güncel kaydı içermeli")
+
+    def test_geri_yukleme_geri_alma_gecmisini_temizler(self):
+        """Yedekten geri yükleme sonrası Ctrl+Z, ESKİ veritabanına ait
+        işlemleri yeni dosyaya uygulamamalı — geçmiş temizlenmeli."""
+        import cuzdan as _c
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "", "25")
+        self.assertTrue(self.app._geri_al_yigini,
+                        "kayıt geri alma yığınına girmeli")
+
+        # Mevcut veritabanının kopyası 'yedek dosyası' rolünde
+        self.app.db.commit()
+        yedek = os.path.join(self.gecici, "yedek.db")
+        shutil.copy(_c.veri_yolu(), yedek)
+
+        eski_fd = _c.filedialog
+
+        class SahteDosyaDiyalogu:
+            @staticmethod
+            def askopenfilename(**kw):
+                return yedek
+
+        _c.filedialog = SahteDosyaDiyalogu
+        try:
+            self.app._geri_yukle()   # onay diyalogları setUp'ta Evet döndürür
+        finally:
+            _c.filedialog = eski_fd
+
+        self.assertEqual(self.app._geri_al_yigini, [],
+                         "geri yükleme geçmişi temizlemeli")
+        self.app._geri_al()          # boş yığın: hiçbir şeyi bozmamalı
+        self.assertEqual(len(self.kayitlar()), 1)
+        self.assertEqual(self.kayitlar()[0][4], 25.0)
+
+    def test_arama_temizle_dugmesi(self):
+        """✕ düğmesi aramayı boşaltır ve liste ay kapsamına döner."""
+        self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Market",
+                       "ekmek", "25")
+        self.app.f_ara_var.set("ekmek")
+        if self.app._arama_isi:
+            self.app.after_cancel(self.app._arama_isi)
+        self.app._arama_simdi_listele()
+
+        self.app.f_ara_temizle._komut()          # ✕'e tıklamayla aynı
+        self.assertEqual(self.app.f_ara.get(), "")
+
+    def test_ctrl_f_aramaya_odaklanir(self):
+        """Ctrl+F Kayıtlar sekmesine geçip arama kutusuna odaklanmalı. Gizli
+        (withdraw) pencerede gerçek odak yerleşmediğinden pencere kısa süre
+        gösterilerek odak doğrulanır."""
+        import cuzdan as _c
+        self.app._ust_sekme_sec(self.app._tab_sorgu)   # başka sekmedeyken
+        self.app.deiconify()
+        self.app.update()
+        self.app._aramaya_odaklan()
+        self.app.update()
+        # Kayıtlar sekmesi öne gelmeli (deterministik gözlemlenebilir etki)
+        self.assertEqual(
+            self.app.ust_sekmeleri[self.app._tab_kayit].cget("bg"), _c.BLUE)
+        # Odak arama kutusunda olmalı
+        self.assertIs(self.app.focus_get(), self.app.f_ara)
+        self.app.withdraw()
+
+    def test_yinele_ekleme_ve_silme(self):
+        """Ctrl+Y: geri alınan ekleme/güncelleme/silme yeniden uygulanmalı."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "ekmek", "25")
+        self.assertEqual(len(self.kayitlar()), 1)
+
+        self.app._geri_al()                       # ekleme geri alındı
+        self.assertEqual(len(self.kayitlar()), 0)
+        self.app._yinele()                        # yeniden eklendi
+        self.assertEqual(len(self.kayitlar()), 1)
+        self.assertEqual(self.kayitlar()[0][4], 25.0)
+
+        # Güncelleme de yinelemeli
+        r = self.bos_satir(0)
+        self.yaz(r, 5, "40")
+        self.app._satiri_kaydet(r)
+        self.assertEqual(self.kayitlar()[0][4], 40.0)
+        self.app._geri_al()
+        self.assertEqual(self.kayitlar()[0][4], 25.0)
+        self.app._yinele()
+        self.assertEqual(self.kayitlar()[0][4], 40.0)
+
+    def test_yeni_islem_yinele_yigosunu_temizler(self):
+        """Geri al → yeni işlem yap → Ctrl+Y artık bir şey yapmamalı
+        (yinele geçmişi geçersizleşir; kopuk redo veri bozar)."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "ekmek", "25")
+        self.app._geri_al()                       # kayıt gitti, redo'ya kondu
+        self.assertEqual(len(self.kayitlar()), 0)
+
+        # Yeni ve alakasız bir kayıt: redo yığınını temizlemeli
+        self.satir_gir(self.bos_satir(0), self.tarih, "Gelir", "Maaş", "", "100")
+        self.assertEqual(len(self.kayitlar()), 1)
+        self.app._yinele()                        # no-op olmalı
+        self.assertEqual(len(self.kayitlar()), 1,
+                         "kopuk Ctrl+Y eski kaydı geri getirmemeli")
+        self.assertEqual(self.kayitlar()[0][2], "Maaş")
+
     def test_cok_satirli_yapistirma(self):
         """Excel'den kopyalanmış 3×5 blok aktif hücreden başlayıp yerleşmeli,
         tümü tek geri alma grubu olmalı."""
@@ -639,6 +877,33 @@ class ArayuzTest(unittest.TestCase):
         self.app.yil_ozet_ciz()     # hata fırlatmamalı
         self.app.grafik_ciz()
         self.assertIn(str(self.bugun.year), self.app.yil_ozet_baslik.cget("text"))
+
+    def test_grafik_kategori_kipi(self):
+        """Grafik 'Gider Dağılımı' kipinde kategori bazlı toplamları çizmeli.
+        Kip seçimi hatasız çalışmalı ve doğru kategori toplamını sorgulamalı."""
+        import cuzdan as _c
+        self._sorgu_kur()
+        self.app._ust_sekme_sec(self.app._tab_grafik)
+
+        # Kip değişimi hatasız çizmeli
+        self.app._grafik_kip_sec("gider")
+        self.assertEqual(self.app.grafik_kip, "gider")
+        self.assertEqual(
+            self.app.grafik_kip_dugmeleri["gider"].cget("bg"), _c.BLUE)
+
+        # Kategori sorgusunun doğruluğu: son 6 ay içinde Market 2500+3000=5500
+        self.app._grafik_aralik_sec(6)
+        aylar = self.app._grafik_ay_penceresi()
+        isaretler = ",".join("?" * len(aylar))
+        market = self.app.db.execute(
+            f"SELECT SUM(tutar) FROM kayitlar WHERE tur='Gider' AND kategori='Market' "
+            f"AND substr(tarih,1,7) IN ({isaretler})", aylar).fetchone()[0]
+        self.assertEqual(market, 5500.0)
+
+        # Gelir kipine geçiş de hatasız
+        self.app._grafik_kip_sec("gelir")
+        self.assertEqual(self.app.grafik_kip, "gelir")
+        self.app._grafik_kip_sec("trend")   # başlangıç kipine dön
 
 
 if __name__ == "__main__":

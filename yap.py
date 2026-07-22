@@ -16,6 +16,13 @@ import re
 import subprocess
 import sys
 
+# Çıktı bir boruya/dosyaya yönlendirildiğinde Windows cp1252'ye düşüyor ve
+# Türkçe karakterli mesajlar UnicodeEncodeError ile betiği çökertiyordu.
+# UTF-8'e sabitle; olmadı harf düşür ama asla çökme.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 KOK = os.path.dirname(os.path.abspath(__file__))
 SURUM_BILGI_DOSYASI = os.path.join(KOK, "version_info.txt")
 

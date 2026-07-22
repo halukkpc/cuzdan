@@ -2,12 +2,13 @@
 """Cüzdan — Basit Gelir/Gider Takip Programı"""
 
 # Tek sürüm kaynağı: Cuzdan.iss bu satırı okuyup kurulum sürümünü buradan alır.
-SURUM = "1.3.5"
+SURUM = "1.4.2"
 
 import os
 import sys
 import glob
 import bisect
+import calendar
 import shutil
 import sqlite3
 import tkinter as tk
@@ -113,6 +114,14 @@ def tr_kucuk(s):
     return s.replace("I", "ı").replace("İ", "i").lower()
 
 
+def like_kalip(metin):
+    """Arama metnini LIKE kalıbına çevirir. Kullanıcının yazdığı % _ \\
+    karakterleri joker değil düz metin sayılır; sorgu ESCAPE '\\' ile
+    çalıştırılmalıdır. (Yoksa "%50" araması tüm kayıtları buluyordu.)"""
+    m = metin.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{m}%"
+
+
 def para(n):
     s = f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return s + " ₺"
@@ -130,10 +139,12 @@ def tutar_coz(metin):
     """
     if metin is None:
         return None
-    m = metin.replace("₺", "").replace(" ", "").replace(" ", "")
-    for isaret in ("+", "−", "-"):
-        m = m.replace(isaret, "")
-    m = m.strip()
+    m = metin.replace("₺", "").replace(" ", "").replace(" ", "").strip()
+    if m[:1] in ("+", "−", "-"):
+        # İşaret yalnızca BAŞTA anlamlıdır; içerideki işaret ("1-5" gibi)
+        # aşağıdaki rakam denetimine takılıp metni geçersiz kılar. Eskiden
+        # işaretler her yerden siliniyordu ve "1-5" sessizce 15 oluyordu.
+        m = m[1:]
     if not m or m.count(",") > 1:
         return None
     tam, _, kesir = m.partition(",")
@@ -349,6 +360,11 @@ class TakvimPopup(tk.Toplevel):
         self.deiconify()          # şimdi göster — konumu belirlendikten sonra
         self.bind("<Escape>", lambda e: self.destroy())
         self.lift()
+        # Klavye odağını popup'a al: hem Escape odak ana penceredeyken de
+        # çalışır, hem de dışarıya tıklanınca (odak kaybı) popup kendini
+        # kapatır — docstring'deki "dışarıya tıklanınca kapanır" sözü bu.
+        self.focus_set()
+        self.bind("<FocusOut>", self._odak_kaybi)
         try:
             # Kısa süreli topmost: ana pencere önde olsa bile üstte açılsın,
             # sonra normal davranışa dönsün (başka pencerelere geçince arkaya alınsın)
@@ -387,7 +403,6 @@ class TakvimPopup(tk.Toplevel):
             tk.Label(self._grid, text=ad, bg=SURFACE, fg=MUTED,
                      font=("Segoe UI", 8, "bold"), width=3
                      ).grid(row=0, column=i, padx=1, pady=1)
-        import calendar
         bugun = date.today()
         for hafta_i, hafta in enumerate(
                 calendar.monthcalendar(self._yil, self._ay), start=1):
@@ -424,6 +439,21 @@ class TakvimPopup(tk.Toplevel):
         self.entry.event_generate("<Return>")
         self.destroy()
 
+    def _odak_kaybi(self, event=None):
+        """Odak popup dışına çıktı (dışarıya ya da başka pencereye tıklandı):
+        kapan. Gün etiketleri (Label) tıklamayla odak almadığından popup içi
+        tıklamalar bu olayı üretmez; olay yalnızca gerçek dışarı geçişte gelir."""
+        if not self.winfo_exists():
+            return
+        try:
+            odak = self.focus_get()
+        except (KeyError, tk.TclError):
+            odak = None  # odak Tk'nin tanımadığı bir yerde (örn. menü/başka uygulama)
+        if odak is not None and (odak is self
+                                 or str(odak).startswith(str(self) + ".")):
+            return  # odak hâlâ popup'ın içinde — kapanma
+        self.destroy()
+
     def destroy(self):
         if TakvimPopup._aktif is self:
             TakvimPopup._aktif = None
@@ -431,10 +461,15 @@ class TakvimPopup(tk.Toplevel):
 
 
 
+# Pencere başlığı tek yerde tanımlı: hem __init__ hem tek-örnek denetimi
+# (var olan pencereyi başlığından bulur) aynı metni kullansın.
+PENCERE_BASLIGI = f"Cüzdan {SURUM} — Gelir Gider Takibi"
+
+
 class Cuzdan(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(f"Cüzdan {SURUM} — Gelir Gider Takibi")
+        self.title(PENCERE_BASLIGI)
         self.geometry("1265x700")  # varsayılan genişlik %10 artırıldı (1150 -> 1265)
         # Alt sınır ay çubuğuna göre: 270 (sol panel) + 32 (boşluk) + ~868
         # (12 ay + "Tüm Yıl"). Daha dar pencerede son ay düğmeleri kırpılıp
@@ -451,6 +486,7 @@ class Cuzdan(tk.Tk):
         self._kolon_genislikleri = self._kolon_genislikleri_yukle()
         self._resize_kolon = None
         self._geri_al_yigini = []    # Ctrl+Z: her öğe bir işlem grubu (liste)
+        self._yinele_yigini = []     # Ctrl+Y: geri alınan gruplar buraya taşınır
         self._geri_al_grup = None    # açık grup varsa işlemler buraya toplanır
 
         satir = self.db.execute(
@@ -482,8 +518,15 @@ class Cuzdan(tk.Tk):
             except Exception:
                 pass
             self._arama_isi = None
+        # Kapanışta da yedek al: açılış yedeği yalnızca bir önceki oturumu
+        # yansıtıyordu; program gün boyu açık kalıp çökerse ya da veritabanı
+        # bozulursa gün içindeki değişiklikler yedeksiz kalıyordu.
         try:
             self.db.commit()
+            self._yedek_al()
+        except Exception:
+            pass
+        try:
             self.db.close()
         except Exception:
             pass
@@ -746,6 +789,11 @@ class Cuzdan(tk.Tk):
                   SURFACE, FG).pack(side="bottom", fill="x", padx=16, pady=(10, 16))
         self._btn(sol, "⟲  Yedekten Geri Yükle", self._geri_yukle,
                   SURFACE, FG).pack(side="bottom", fill="x", padx=16, pady=(10, 10))
+        # Otomatik yedekler veritabanıyla AYNI diskte durur; disk ölürse ikisi
+        # de gider. Bu düğme güncel veritabanını kullanıcının seçtiği yere
+        # (USB, bulut klasörü) kopyalar — dış güvenlik yedeği.
+        self._btn(sol, "⬇  Yedeği Dışa Aktar", self._yedek_disa_aktar,
+                  SURFACE, FG).pack(side="bottom", fill="x", padx=16, pady=(10, 0))
 
         # -- Kategori yönetimi
         self.kat_tur = "Gider"
@@ -828,6 +876,7 @@ class Cuzdan(tk.Tk):
         tab_sorgu = tk.Frame(sekme_konteyner, bg=BG)
         for f in (tab_kayit, tab_yil, tab_grafik, tab_sorgu):
             f.grid(row=0, column=0, sticky="nsew")
+        self._tab_kayit = tab_kayit
         self._tab_yil, self._tab_grafik, self._tab_sorgu = tab_yil, tab_grafik, tab_sorgu
 
         self.ust_sekmeleri = {}
@@ -884,16 +933,31 @@ class Cuzdan(tk.Tk):
         self.f_kategori.pack(side="left", padx=(4, 12))
 
         tk.Label(filtre, text="Ara:", bg=BG, fg=MUTED, font=FONT_B).pack(side="left")
-        self.f_ara = self._entry(filtre, width=16)
-        self.f_ara.pack(side="left", padx=4, ipady=3)
+        self.f_ara_var = tk.StringVar(self)
+        self.f_ara = self._entry(filtre, width=16, textvariable=self.f_ara_var)
+        self.f_ara.pack(side="left", padx=(4, 0), ipady=3)
+        # ✕ temizle: aramayı boşaltır (Excel'deki gibi tümünü elle silmeye gerek
+        # kalmasın). StringVar izlemesi zaten listeyi tazeler.
+        self.f_ara_temizle = YuvarlakButon(
+            filtre, text="✕", command=lambda: self.f_ara_var.set(""),
+            bg=SURFACE, fg=MUTED, activebackground=SURF2, activeforeground=FG,
+            font=FONT_B, padx=7, pady=3, border=SURF2)
+        self.f_ara_temizle.pack(side="left", padx=(3, 4))
+        # Ctrl+F: nerede olursak olalım aramaya odaklan ve içeriği seç (Excel/
+        # tarayıcı alışkanlığı). bind_all uygulama genelinde çalışır.
+        self.bind_all("<Control-f>", self._aramaya_odaklan)
+        self.bind_all("<Control-F>", self._aramaya_odaklan)
 
         for w in (self.f_tur, self.f_kategori):
             w.bind("<<ComboboxSelected>>", lambda e: self.listele())
         # Aramada 250 ms bekleyip listele: kullanıcı yazarken her tuşta 4000
         # satırın tamamını yeniden çizmek 30+ saniye takılmaya yol açıyordu.
         # Debounce arama gecikmesini kullanıcı için görünmez tutar.
+        # Tetikleyici KeyRelease değil StringVar izlemesi: tuş olayı üretmeyen
+        # değişiklikler (fare ile yapıştırma vb.) de listeyi tazelesin.
         self._arama_isi = None
-        self.f_ara.bind("<KeyRelease>", self._arama_bekleyip_listele)
+        self.f_ara_var.trace_add(
+            "write", lambda *_a: self._arama_bekleyip_listele())
 
         self._btn(filtre, "🗑 Sil", self.sil, RED).pack(side="right", padx=(6, 0))
         self._btn(filtre, "📊 Excel'e Aktar", self.excel_aktar,
@@ -964,6 +1028,8 @@ class Cuzdan(tk.Tk):
         self.izg_canvas.bind("<Control-V>", self._hucre_yapistir)
         self.izg_canvas.bind("<Control-z>", self._geri_al)
         self.izg_canvas.bind("<Control-Z>", self._geri_al)
+        self.izg_canvas.bind("<Control-y>", self._yinele)
+        self.izg_canvas.bind("<Control-Y>", self._yinele)
         self.izg_canvas.bind("<Button-1>", lambda e: self.izg_canvas.focus_set())
 
         self._sag_tik_menu = tk.Menu(self, tearoff=0, bg=SURFACE, fg=FG,
@@ -980,7 +1046,8 @@ class Cuzdan(tk.Tk):
 
         tk.Label(tab_kayit, text="İpucu: Excel gibi çalışır — ok tuşlarıyla gezinin, yazmaya "
                  "başlayın ya da F2 / çift tıklama ile düzenleyin. Enter alt satıra, Tab yan "
-                 "hücreye geçer. Delete temizler, Ctrl+C/V kopyalar-yapıştırır, Ctrl+Z geri alır. "
+                 "hücreye geçer. Delete temizler, Ctrl+C/V kopyalar-yapıştırır, "
+                 "Ctrl+Z geri alır, Ctrl+Y yineler. "
                  "Satır numarasına tıklayınca tüm satır, başlığa tıklayınca tüm sütun seçilir. "
                  "Kaydı silmek için satır numarasına tıklayıp Delete'e basın; "
                  "Ctrl+A hepsini seçer. Tutarlarda nokta binlik, virgül kuruş "
@@ -1018,6 +1085,26 @@ class Cuzdan(tk.Tk):
             b.pack(side="left", padx=(0, 6))
             self.grafik_dugmeleri[ay] = b
         self._grafik_dugme_boya()
+
+        # Grafik kipi: aylık trend (gelir/gider çubukları) ya da kategori
+        # dağılımı ("param nereye gidiyor?"). Aralık düğmeleri her kipte geçerli.
+        grafik_kip_bar = tk.Frame(tab_grafik, bg=BG)
+        grafik_kip_bar.pack(fill="x", pady=(8, 0))
+        tk.Label(grafik_kip_bar, text="Görünüm:", bg=BG, fg=MUTED,
+                 font=FONT_B).pack(side="left", padx=(6, 8))
+        self.grafik_kip = "trend"
+        self.grafik_kip_dugmeleri = {}
+        for etiket, kip in (("Aylık Trend", "trend"),
+                            ("Gider Dağılımı", "gider"),
+                            ("Gelir Dağılımı", "gelir")):
+            b = YuvarlakButon(grafik_kip_bar, text=etiket, font=FONT_B,
+                              padx=12, pady=4, bg=PANEL, fg=MUTED,
+                              activebackground=SURF2, activeforeground=FG,
+                              border=SURF2,
+                              command=lambda k=kip: self._grafik_kip_sec(k))
+            b.pack(side="left", padx=(0, 6))
+            self.grafik_kip_dugmeleri[kip] = b
+        self._grafik_kip_boya()
 
         self.grafik = tk.Canvas(tab_grafik, bg=BG, highlightthickness=0)
         self.grafik.pack(fill="both", expand=True, padx=10, pady=10)
@@ -1200,6 +1287,12 @@ class Cuzdan(tk.Tk):
             return
         self.db = self._db_ac()
         self._semayi_kur()
+        # Geri alma geçmişi ESKİ veritabanına aittir: aynı id'ler geri
+        # yüklenen dosyada başka kayıtlara denk gelebilir; Ctrl+Z/Ctrl+Y yanlış
+        # kaydı siler ya da var olan id'ye INSERT deneyip hata fırlatırdı.
+        self._geri_al_yigini.clear()
+        self._yinele_yigini.clear()
+        self._geri_al_grup = None
 
         # Ayarlar yedekten geldi: tema ve sütun genişlikleri de tazelenmeli
         self._kolon_genislikleri = self._kolon_genislikleri_yukle()
@@ -1208,13 +1301,44 @@ class Cuzdan(tk.Tk):
         self.tema = satir[0] if satir else "koyu"
         tema_uygula(self.tema)
 
+        self._arayuzu_yeniden_kur()
+        self.yenile()
+        messagebox.showinfo("Tamamlandı", "Veriler yedekten geri yüklendi.")
+
+    def _yedek_disa_aktar(self):
+        """Güncel veritabanının tutarlı bir kopyasını kullanıcının seçtiği yere
+        yazar. sqlite backup kullanılır (düz dosya kopyası açık bir yazma
+        işleminin ortasına denk gelip bozuk kopya üretebilir)."""
+        oneri = f"cuzdan_yedek_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        hedef = filedialog.asksaveasfilename(
+            title="Yedeği farklı kaydet", defaultextension=".db",
+            filetypes=[("Cüzdan Yedeği", "*.db")], initialfile=oneri)
+        if not hedef:
+            return
+        try:
+            # Bekleyen düzenlemeler diske insin ki kopya en güncel hali yansıtsın
+            self._editoru_bitir()
+            self.db.commit()
+            dest = sqlite3.connect(hedef)
+            with dest:
+                self.db.backup(dest)
+            dest.close()
+        except Exception as hata:
+            messagebox.showerror(
+                "Dışa Aktarılamadı",
+                f"Yedek kaydedilemedi:\n{type(hata).__name__}: {hata}")
+            return
+        messagebox.showinfo("Tamamlandı", f"Yedek kaydedildi:\n{hedef}")
+
+    def _arayuzu_yeniden_kur(self):
+        """Tüm arayüzü yıkıp güncel tema/renklerle baştan kurar. Hem tema
+        değişimi hem yedekten geri yükleme bunu kullanır (ikisi de aynı
+        'yık-yeniden çiz' dansını yapıyordu)."""
         for w in self.winfo_children():
             w.destroy()
         self.configure(bg=BG)
         self._stil()
         self._arayuz()
-        self.yenile()
-        messagebox.showinfo("Tamamlandı", "Veriler yedekten geri yüklendi.")
 
     # ------------------------------------------------------------ Yıl/Ay Sekmeleri
     def _sekme_dugmesi(self, parent, metin, komut):
@@ -1354,11 +1478,7 @@ class Cuzdan(tk.Tk):
         # Filtre durumunu koru, arayüzü yeni renklerle baştan kur
         eski_yil, eski_ay = self.secili_yil, self.secili_ay
         eski = (self.f_tur.get(), self.f_kategori.get(), self.f_ara.get())
-        for w in self.winfo_children():
-            w.destroy()
-        self.configure(bg=BG)
-        self._stil()
-        self._arayuz()  # bugünün yıl/ayını seçip kuruluşu kendi içinde tamamlar
+        self._arayuzu_yeniden_kur()  # bugünün yıl/ayını seçip kuruluşu tamamlar
         if eski_yil in self.yil_sirasi:
             self.secili_yil = eski_yil
             self.secili_ay = eski_ay
@@ -1718,11 +1838,20 @@ class Cuzdan(tk.Tk):
         hedefler = ([(rr, c) for rr in list(self._veri_satir_sirasi)]
                     if self._secim_kipi == "sutun" else [(r, c)])
         self._geri_al_grup_basla()
+        temizlendi = False
         for rr, cc in hedefler:
             w = self.hucre.get((rr, cc))
             if w and w.cget("text"):
                 w.config(text="")
+                temizlendi = True
                 self._satiri_kaydet(rr)
+        # Temizlik satırı geçersiz bıraktıysa veritabanı değişmez ve gruba
+        # hiçbir işlem yazılmaz; boş grup da yığına girmediğinden Ctrl+Z bir
+        # önceki ALAKASIZ işlemi geri alıyordu. Görüntü-tazeleme adımı koy:
+        # _geri_al bu türe dokunmaz, sonundaki yenile() hücreyi veritabanındaki
+        # haliyle geri getirir.
+        if temizlendi and not self._geri_al_grup:
+            self._geri_al_kaydet(("goruntu", None, None, None))
         self._geri_al_grup_bitir()
 
     def _hepsini_sil(self):
@@ -1750,13 +1879,32 @@ class Cuzdan(tk.Tk):
         self.yenile()
 
     def _hucre_kopyala(self, event=None):
+        """Ctrl+C: hücre kipinde aktif hücreyi; satır/sütun/hepsi kipinde tüm
+        seçili bandı Excel'in anlayacağı biçimde (sekme + satır sonu) kopyalar.
+        Kopyalanan biçim _hucre_yapistir'in beklediğiyle aynıdır — ızgaradan
+        ızgaraya gidiş-dönüş çalışır."""
         if self._aktif_hucre is None:
             return None
         r, c = self._aktif_hucre
-        w = self.hucre.get((r, c))
-        if w:
-            self.clipboard_clear()
-            self.clipboard_append(self._hucre_metni_al(c, w.cget("text")))
+        son_c = len(IZGARA_KOLONLAR)
+        if self._secim_kipi == "satir":
+            satirlar, sutunlar = [r], range(1, son_c + 1)
+        elif self._secim_kipi == "sutun":
+            satirlar, sutunlar = self._veri_satir_sirasi, [c]
+        elif self._secim_kipi == "hepsi":
+            satirlar, sutunlar = self._veri_satir_sirasi, range(1, son_c + 1)
+        else:
+            satirlar, sutunlar = [r], [c]
+        parcalar = []
+        for rr in satirlar:
+            hucreler = [self._hucre_metni_al(cc, self.hucre[(rr, cc)].cget("text"))
+                        for cc in sutunlar]
+            # Izgaranın sonundaki boş dolgu satırları panoya taşınmasın
+            if len(satirlar) > 1 and not any(h.strip() for h in hucreler):
+                continue
+            parcalar.append("\t".join(hucreler))
+        self.clipboard_clear()
+        self.clipboard_append("\r\n".join(parcalar))
         return "break"
 
     def _hucre_yapistir(self, event=None):
@@ -1822,6 +1970,12 @@ class Cuzdan(tk.Tk):
                                + ", ".join(atilanlar)) if atilanlar else \
                               "Kaydedilmedi — satır eksik ya da geçersiz."
                     self._satir_gecersiz(r, gerekce)
+            # Hiçbir satır kaydedilemediyse (tümü yeni ve eksik/geçersiz) grup
+            # boş kalır ve yığına girmezdi; Ctrl+Z'nin yapıştırılan metni
+            # ekrandan geri alabilmesi için görüntü-tazeleme adımı koy
+            # (bkz. _satir_gecersiz ve _secimi_temizle).
+            if not self._geri_al_grup:
+                self._geri_al_kaydet(("goruntu", None, None, None))
         finally:
             self._geri_al_grup_bitir()
         return "break"
@@ -1854,6 +2008,7 @@ class Cuzdan(tk.Tk):
         if grup:
             self._geri_al_yigini.append(grup)
             del self._geri_al_yigini[:-GERI_AL_SINIRI]
+            self._yinele_yigini.clear()  # yeni işlem yinele geçmişini geçersiz kılar
 
     def _geri_al_kaydet(self, islem):
         """islem = (tur, dbid, eski_veriler, yeni_veriler). Bir grup açıksa
@@ -1863,13 +2018,16 @@ class Cuzdan(tk.Tk):
         else:
             self._geri_al_yigini.append([islem])
             del self._geri_al_yigini[:-GERI_AL_SINIRI]
+            self._yinele_yigini.clear()  # yeni işlem yinele geçmişini geçersiz kılar
 
     def _geri_al(self, event=None):
-        """Ctrl+Z: son kullanıcı işlemini (grup halinde) tersine çevirir."""
+        """Ctrl+Z: son kullanıcı işlemini (grup halinde) tersine çevirir ve
+        grubu yinele yığınına taşır (Ctrl+Y ile geri getirilebilir)."""
         if not self._geri_al_yigini:
             return "break"
         self._editoru_iptal()
-        for tur, dbid, eski, yeni in reversed(self._geri_al_yigini.pop()):
+        grup = self._geri_al_yigini.pop()
+        for tur, dbid, eski, yeni in reversed(grup):
             if tur == "ekle":
                 self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
             elif tur == "guncelle":
@@ -1879,7 +2037,36 @@ class Cuzdan(tk.Tk):
                 self.db.execute("INSERT INTO kayitlar (id, tarih, tur, kategori, "
                                 "aciklama, tutar) VALUES (?, ?, ?, ?, ?, ?)",
                                 (dbid,) + tuple(eski))
+            # "goruntu" (ve bilinmeyen türler): veritabanına dokunmaz, aşağıdaki
+            # yenile() ekranı veritabanındaki haliyle tazeler (bkz. _secimi_temizle)
         self.db.commit()
+        self._yinele_yigini.append(grup)
+        del self._yinele_yigini[:-GERI_AL_SINIRI]
+        self.yenile()
+        return "break"
+
+    def _yinele(self, event=None):
+        """Ctrl+Y: son geri alınan işlemi yeniden uygular ve grubu tekrar geri
+        alma yığınına koyar. Geri almanın tam tersi yönde çalışır; grup İLERİ
+        sırada işlenir (geri alma reversed işliyordu)."""
+        if not self._yinele_yigini:
+            return "break"
+        self._editoru_iptal()
+        grup = self._yinele_yigini.pop()
+        for tur, dbid, eski, yeni in grup:
+            if tur == "ekle":
+                self.db.execute("INSERT INTO kayitlar (id, tarih, tur, kategori, "
+                                "aciklama, tutar) VALUES (?, ?, ?, ?, ?, ?)",
+                                (dbid,) + tuple(yeni))
+            elif tur == "guncelle":
+                self.db.execute("UPDATE kayitlar SET tarih=?, tur=?, kategori=?, "
+                                "aciklama=?, tutar=? WHERE id=?", tuple(yeni) + (dbid,))
+            elif tur == "sil":
+                self.db.execute("DELETE FROM kayitlar WHERE id=?", (dbid,))
+            # "goruntu": veritabanına dokunmaz, aşağıdaki yenile() ekranı tazeler
+        self.db.commit()
+        self._geri_al_yigini.append(grup)
+        del self._geri_al_yigini[:-GERI_AL_SINIRI]
         self.yenile()
         return "break"
 
@@ -2048,7 +2235,7 @@ class Cuzdan(tk.Tk):
     def _satir_degerleri(self, r):
         # Hücrede gösterilen okları (▾) sıyırıp ham değeri döndür
         return [self._hucre_metni_al(c, self.hucre[(r, c)].cget("text")).strip()
-                for c in range(1, 6)]
+                for c in range(1, len(IZGARA_KOLONLAR) + 1)]
 
     def _satiri_kaydet(self, r):
         """Satırı doğrular ve veritabanına yazar; başarılıysa yerinde biçimler.
@@ -2172,6 +2359,14 @@ class Cuzdan(tk.Tk):
         if mesaj is None:
             self._gecersiz_satirlar.pop(r, None)
         else:
+            # Kayıtlı bir satır İLK KEZ geçersize düşüyorsa ekran ile veritabanı
+            # ayrışmıştır: veritabanı değişmediği için gruba işlem yazılmaz ve
+            # Ctrl+Z bir önceki ALAKASIZ işlemi geri alıyordu. Görüntü-tazeleme
+            # adımı yazılır; _geri_al bu türe dokunmaz, sonundaki yenile()
+            # hücreleri veritabanındaki haliyle geri getirir.
+            if (r not in self._gecersiz_satirlar
+                    and self.satir_dbid.get(r) is not None):
+                self._geri_al_kaydet(("goruntu", None, None, None))
             self._gecersiz_satirlar[r] = mesaj
         w = self.hucre.get((r, 0))
         if w and w.winfo_exists():
@@ -2221,6 +2416,16 @@ class Cuzdan(tk.Tk):
             self._geri_al_kaydet(("sil", dbid, eski, None))
         self.yenile()
 
+    def _aramaya_odaklan(self, event=None):
+        """Ctrl+F: Kayıtlar sekmesindeki arama kutusuna odaklanır ve mevcut
+        metni seçer (hemen üzerine yazılabilsin). Kayıtlar sekmesi açık değilse
+        önce ona geçer."""
+        if hasattr(self, "_ust_sekme_sec") and hasattr(self, "_tab_kayit"):
+            self._ust_sekme_sec(self._tab_kayit)
+        self.f_ara.focus_set()
+        self.f_ara.select_range(0, "end")
+        return "break"
+
     def _arama_bekleyip_listele(self, event=None):
         """Arama kutusundaki hızlı ardışık tuş basımlarını tek bir listele()
         çağrısında birleştirir."""
@@ -2258,8 +2463,9 @@ class Cuzdan(tk.Tk):
         if ara:
             # trkucuk: SQLite LIKE'ı yalnızca ASCII harfleri katlar; "şeker"
             # araması "Şeker" kaydını bulamıyordu
-            sql += " AND (trkucuk(aciklama) LIKE ? OR trkucuk(kategori) LIKE ?)"
-            kalip = f"%{tr_kucuk(ara)}%"
+            sql += (" AND (trkucuk(aciklama) LIKE ? ESCAPE '\\' "
+                    "OR trkucuk(kategori) LIKE ? ESCAPE '\\')")
+            kalip = like_kalip(tr_kucuk(ara))
             p += [kalip, kalip]
         sql += " ORDER BY tarih DESC, id DESC"
         return sql, p
@@ -2457,13 +2663,45 @@ class Cuzdan(tk.Tk):
                 b.config(bg=BLUE, fg=BTN_FG, activebackground=BLUE)
             else:
                 b.config(bg=PANEL, fg=MUTED, activebackground=SURF2)
+
+    def _grafik_kip_sec(self, kip):
+        self.grafik_kip = kip
+        self._grafik_kip_boya()
+        self.grafik_ciz()
+
+    def _grafik_kip_boya(self):
+        for kip, b in self.grafik_kip_dugmeleri.items():
+            if kip == self.grafik_kip:
+                b.config(bg=BLUE, fg=BTN_FG, activebackground=BLUE)
+            else:
+                b.config(bg=PANEL, fg=MUTED, activebackground=SURF2)
+
+    def _grafik_ay_penceresi(self):
+        """Grafik aralığına (grafik_aralik) göre gösterilecek ay kodları
+        (YYYY-MM): veri bulunan ayların son N tanesi. Trend ve kategori
+        grafikleri aynı pencereyi kullanır."""
+        aylar = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT substr(tarih, 1, 7) FROM kayitlar ORDER BY 1")]
+        return aylar[-self.grafik_aralik:]
+
+    def _grafik_aralik_adi(self):
+        return {3: "Son 3 Ayın", 6: "Son 6 Ayın", 12: "Son 1 Yılın"}.get(
+            self.grafik_aralik, "Tüm Zamanların")
+
     def grafik_ciz(self):
+        """Grafik sekmesini seçili kipe göre çizer (aylık trend / kategori
+        dağılımı). Ortak tuval hazırlığı burada yapılır."""
         c = self.grafik
         c.delete("all")
         w, h = c.winfo_width(), c.winfo_height()
         if w < 50 or h < 50:
             return
+        if getattr(self, "grafik_kip", "trend") == "trend":
+            self._grafik_trend_ciz(c, w, h)
+        else:
+            self._grafik_kategori_ciz(c, w, h, self.grafik_kip)
 
+    def _grafik_trend_ciz(self, c, w, h):
         veriler = {}  # kod -> [gelir, gider]
         for kod, tur, toplam in self.db.execute(
                 "SELECT substr(tarih, 1, 7), tur, SUM(tutar) FROM kayitlar "
@@ -2472,9 +2710,7 @@ class Cuzdan(tk.Tk):
             veriler[kod][0 if tur == "Gelir" else 1] = toplam
         aylar = sorted(veriler)[-self.grafik_aralik:]
 
-        baslik = {3: "Son 3 Ayın", 6: "Son 6 Ayın", 12: "Son 1 Yılın"}.get(
-            self.grafik_aralik, "Tüm Zamanların")
-        c.create_text(w / 2, 24, text=f"{baslik} Gelir / Gider Özeti",
+        c.create_text(w / 2, 24, text=f"{self._grafik_aralik_adi()} Gelir / Gider Özeti",
                       fill=FG, font=FONT_HEAD)
         # Gösterge
         c.create_rectangle(w / 2 - 110, 44, w / 2 - 94, 58, fill=GREEN, width=0)
@@ -2520,6 +2756,54 @@ class Cuzdan(tk.Tk):
                       else self._ay_adi(kod))
             c.create_text(merkez, alt + 16, text=etiket, fill=MUTED,
                           font=("Segoe UI", 8) if cok else FONT)
+
+    def _grafik_kategori_ciz(self, c, w, h, kip):
+        """Seçili aralıkta gider/gelir toplamını kategoriye göre yatay çubuklarla
+        çizer ("param nereye gidiyor?"). Çubuklar büyükten küçüğe sıralı; her
+        çubuğun yanında tutar ve toplama oranı (%) yazar."""
+        ad = "Gelir" if kip == "gelir" else "Gider"
+        renk = GREEN if kip == "gelir" else RED
+        c.create_text(w / 2, 24,
+                      text=f"{self._grafik_aralik_adi()} {ad} Dağılımı — Kategoriye Göre",
+                      fill=FG, font=FONT_HEAD)
+
+        aylar = self._grafik_ay_penceresi()
+        if not aylar:
+            c.create_text(w / 2, h / 2,
+                          text="Henüz kayıt yok.\nSol panelden ilk kaydınızı ekleyin.",
+                          fill=MUTED, font=FONT_HEAD, justify="center")
+            return
+        isaretler = ",".join("?" * len(aylar))
+        satirlar = self.db.execute(
+            f"SELECT kategori, SUM(tutar) FROM kayitlar WHERE tur = ? "
+            f"AND substr(tarih, 1, 7) IN ({isaretler}) "
+            f"GROUP BY kategori ORDER BY 2 DESC", [ad] + aylar).fetchall()
+        if not satirlar:
+            c.create_text(w / 2, h / 2,
+                          text=f"Seçili aralıkta {ad.lower()} kaydı yok.",
+                          fill=MUTED, font=FONT_HEAD, justify="center")
+            return
+
+        toplam = sum(t for _, t in satirlar) or 1
+        maks = satirlar[0][1] or 1
+        ust = 64
+        # Çok kategori olduğunda satırlar ekrana sığsın diye satır yüksekliği
+        # kullanılabilir alandan pay edilir (üst sınır 46 px)
+        satir_h = min(46, max(18, (h - ust - 24) / len(satirlar)))
+        etiket_sag = 150                 # kategori adları bu x'te sağa yaslanır
+        bar_sol = etiket_sag + 12
+        bar_alan = max(40, w - bar_sol - 190)  # sağda tutar + yüzde için yer
+        for i, (kat, tutar) in enumerate(satirlar):
+            y = ust + i * satir_h + satir_h / 2
+            c.create_text(etiket_sag, y, text=kat, fill=FG, font=FONT, anchor="e")
+            bar_w = bar_alan * (tutar / maks)
+            c.create_rectangle(bar_sol, y - satir_h * 0.32,
+                               bar_sol + bar_w, y + satir_h * 0.32,
+                               fill=renk, width=0)
+            yuzde = 100 * tutar / toplam
+            c.create_text(bar_sol + bar_w + 10, y,
+                          text=f"{para(tutar)}  ({yuzde:.0f}%)",
+                          fill=MUTED, font=("Segoe UI", 9), anchor="w")
 
     # ------------------------------------------------------------ Sorgu
     # Hazır tarih aralıkları: kod -> etiket. Kaydedilirken kod saklanır ki
@@ -2831,7 +3115,11 @@ class Cuzdan(tk.Tk):
         """Aralık kodunu (baslangic_iso, bitis_iso) çiftine çevirir. Boş = sınırsız."""
         bugun = bugun or date.today()
         if kod == "bu_ay":
-            return (date(bugun.year, bugun.month, 1).isoformat(), bugun.isoformat())
+            # Ayın SONUNA kadar: ileri tarihli kayıtlar (örn. ay sonuna yazılmış
+            # kira) "Bu Ay" görünümünden düşmesin ("bugüne kadar" değil dönem filtresi)
+            son = calendar.monthrange(bugun.year, bugun.month)[1]
+            return (date(bugun.year, bugun.month, 1).isoformat(),
+                    date(bugun.year, bugun.month, son).isoformat())
         if kod == "son_3":
             return (Cuzdan._ay_ekle(bugun, -3).isoformat(), bugun.isoformat())
         if kod == "son_6":
@@ -2839,7 +3127,9 @@ class Cuzdan(tk.Tk):
         if kod == "son_12":
             return (Cuzdan._ay_ekle(bugun, -12).isoformat(), bugun.isoformat())
         if kod == "bu_yil":
-            return (date(bugun.year, 1, 1).isoformat(), bugun.isoformat())
+            # Aynı gerekçeyle yılın 31 Aralık'ına kadar
+            return (date(bugun.year, 1, 1).isoformat(),
+                    date(bugun.year, 12, 31).isoformat())
         if kod == "ozel":
             def cevir(m):
                 try:
@@ -2856,7 +3146,6 @@ class Cuzdan(tk.Tk):
         yil, ay = divmod(toplam, 12)
         ay += 1
         # Ayın son gününü aşan bir gün varsa kırp (28/29/30/31)
-        import calendar
         son = calendar.monthrange(yil, ay)[1]
         return date(yil, ay, min(d.day, son))
 
@@ -2883,8 +3172,9 @@ class Cuzdan(tk.Tk):
             p += d["kategoriler"]
         ara = self._turkce_duzelt(d.get("ara", "").strip())
         if ara:
-            sql += " AND (trkucuk(aciklama) LIKE ? OR trkucuk(kategori) LIKE ?)"
-            kalip = f"%{tr_kucuk(ara)}%"
+            sql += (" AND (trkucuk(aciklama) LIKE ? ESCAPE '\\' "
+                    "OR trkucuk(kategori) LIKE ? ESCAPE '\\')")
+            kalip = like_kalip(tr_kucuk(ara))
             p += [kalip, kalip]
         for anahtar, karsi in (("min", ">="), ("max", "<=")):
             sayi = tutar_coz(d.get(anahtar, ""))
@@ -2942,7 +3232,9 @@ class Cuzdan(tk.Tk):
     @staticmethod
     def _sorgu_ay_sayisi(bas_iso, bit_iso, satirlar):
         """Aralığın kapsadığı ay sayısı (>=1). Aralık boşsa satırların uç
-        tarihlerinden hesaplanır; onlar da yoksa 1."""
+        tarihlerinden hesaplanır; onlar da yoksa 1. Bitişi geleceğe uzanan
+        aralıklarda ("Bu Yıl" 31 Aralık'a kadar gider) uç bugüne kırpılır —
+        yoksa aylık ortalama henüz yaşanmamış aylara bölünüp sulanıyordu."""
         try:
             if bas_iso and bit_iso:
                 b = date.fromisoformat(bas_iso)
@@ -2954,6 +3246,9 @@ class Cuzdan(tk.Tk):
                 return 1
         except ValueError:
             return 1
+        bugun = date.today()
+        if e > bugun:
+            e = max(b, bugun)
         return max(1, (e.year - b.year) * 12 + (e.month - b.month) + 1)
 
     # ---- Sorgu: kaydetme / yükleme
@@ -3116,6 +3411,44 @@ class Cuzdan(tk.Tk):
         messagebox.showinfo("Tamamlandı", f"{len(satirlar)} kayıt Excel'e aktarıldı:\n{dosya}")
 
 
+def _tek_ornek_denetle():
+    """Aynı anda tek Cüzdan penceresi olsun. Program zaten çalışıyorken tekrar
+    açılırsa var olan pencereyi öne getirir ve False döner (çağıran çıkmalı);
+    ilk örnekse True döner.
+
+    Neden gerekli: her çift tıklama ayrı bir pencere VE ayrı bir veritabanı
+    bağlantısı açıyordu; iki pencere aynı anda yazınca biri diğerinin
+    değişikliğini eski haliyle görüp üzerine yazabilir.
+
+    Windows'a özgü (adlandırılmış mutex + pencere arama). Başka platformda
+    (geliştirme) ya da API çağrısı başarısız olursa denetim atlanır, True
+    döner — kilit yüzünden uygulamanın hiç açılmaması en kötü sonuç olurdu.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        ERROR_ALREADY_EXISTS = 183
+        # Sabit ad (AppId ruhunda), sürümden bağımsız: eski bir sürüm açıkken
+        # yeni sürüm de ikinci pencere açmasın. Mutex tanıtıcısı bilerek
+        # kapatılmaz — süreç bitince Windows serbest bırakır.
+        kernel32.CreateMutexW(None, False, "Cuzdan_TekOrnek_7C4B1E92")
+        if kernel32.GetLastError() != ERROR_ALREADY_EXISTS:
+            return True  # ilk örnek
+        # Zaten çalışan pencereyi bul ve öne getir (kullanıcı "açılmadı"
+        # sanmasın). Simge durumundaysa geri yükle.
+        pencere = user32.FindWindowW(None, PENCERE_BASLIGI)
+        if pencere:
+            user32.ShowWindow(pencere, 9)          # SW_RESTORE
+            user32.SetForegroundWindow(pencere)
+        return False
+    except Exception:
+        return True  # denetim kurulamadıysa uygulamayı engelleme
+
+
 if __name__ == "__main__":
-    app = Cuzdan()
-    app.mainloop()
+    if _tek_ornek_denetle():
+        app = Cuzdan()
+        app.mainloop()

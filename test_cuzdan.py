@@ -7,10 +7,18 @@ Tk penceresi açılmaz: yalnızca modül düzeyindeki yardımcı işlevler ve
 Cuzdan sınıfının staticmethod'ları sınanır.
 """
 
+import os
+import shutil
+import sqlite3
+import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 
-from cuzdan import Cuzdan, like_kalip, para, tr_kucuk, tutar_coz
+from cuzdan import (Cuzdan, like_kalip, para, tr_kucuk, tutar_coz,
+                    kontrol_karakterlerini_temizle,
+                    excel_enjeksiyonundan_temizle,
+                    _db_saglik_kontrolu, _bozuk_dosyayi_karantinaya_al,
+                    _yedekleri_listele, yedek_klasoru)
 
 
 class TutarCozTest(unittest.TestCase):
@@ -63,6 +71,53 @@ class TutarCozTest(unittest.TestCase):
         siliniyordu ve "1-5" sessizce 15 olarak çözülüyordu."""
         for kotu in ("1-5", "1.500-", "1+5", "15−0"):
             self.assertIsNone(tutar_coz(kotu), f"{kotu!r} kabul edilmemeliydi")
+
+    def test_S09_yabanci_ondalik_bicimi_reddedilir(self):
+        """S09: İngilizce ondalık biçimi (virgül binlik, nokta ondalık)
+        yanlışlıkla yapıştırılırsa yanlış yorumlanmaktansa tamamen
+        reddedilmeli. Bu zaten doğru davranıyordu — sözleşmeyi kilitler."""
+        self.assertIsNone(tutar_coz("1,234.56"))
+
+    def test_S16_hassasiyet_kaybeden_asiri_buyuk_tutar_reddedilir(self):
+        """S16: Doğru gruplamalı ama 2**53'ü aşan bir tutar float
+        hassasiyetini kaybeder — 9.007.199.254.740.993 sessizce
+        9007199254740992.0'a (FARKLI bir tam sayıya) yuvarlanır. tutar_coz
+        böyle değerleri artık reddetmeli; sınırın altındakiler etkilenmemeli."""
+        self.assertIsNone(tutar_coz("9.007.199.254.740.993"))
+        self.assertEqual(tutar_coz("9.007.199.254.740.992"), 9007199254740992.0)
+
+
+class KontrolKarakterleriniTemizleTest(unittest.TestCase):
+    """S23: NUL/kontrol karakterleri açıklama gibi serbest metin alanlarına
+    sessizce karışmamalı."""
+
+    def test_nul_ve_bel_silinir(self):
+        self.assertEqual(kontrol_karakterlerini_temizle("aç\x00ıklama\x07"), "açıklama")
+
+    def test_normal_metne_dokunmaz(self):
+        self.assertEqual(kontrol_karakterlerini_temizle("Market alışverişi"),
+                          "Market alışverişi")
+
+    def test_bos_ve_none_guvenli(self):
+        self.assertEqual(kontrol_karakterlerini_temizle(""), "")
+        self.assertIsNone(kontrol_karakterlerini_temizle(None))
+
+
+class ExcelEnjeksiyonTest(unittest.TestCase):
+    """S49: OWASP CSV Injection — '=', '+', '-', '@' ile başlayan hücreler
+    Excel'de formül olarak çalıştırılabilir."""
+
+    def test_tetikleyici_karakterler_tirnaklanir(self):
+        for tehlikeli in ("=1+1", "+1+1", "-1+1", "@SUM(A1)"):
+            self.assertEqual(excel_enjeksiyonundan_temizle(tehlikeli), "'" + tehlikeli)
+
+    def test_normal_metne_dokunmaz(self):
+        self.assertEqual(excel_enjeksiyonundan_temizle("Market alışverişi"),
+                          "Market alışverişi")
+
+    def test_bos_ve_none_guvenli(self):
+        self.assertEqual(excel_enjeksiyonundan_temizle(""), "")
+        self.assertIsNone(excel_enjeksiyonundan_temizle(None))
 
 
 class TekOrnekTest(unittest.TestCase):
@@ -193,6 +248,108 @@ class AyAdiTest(unittest.TestCase):
     def test_kod_cozumu(self):
         self.assertEqual(Cuzdan._ay_adi("2026-07"), "Temmuz 2026")
         self.assertEqual(Cuzdan._ay_adi("2025-01"), "Ocak 2025")
+
+
+class DbSaglikKontroluTest(unittest.TestCase):
+    """Kurtarma Modu kabul testleri: cuzdan.db bozuk/erişilemez olsa bile
+    açılış çökmemeli — sağlık kontrolü bunu güvenilir şekilde tespit etmeli."""
+
+    def setUp(self):
+        self.gecici = tempfile.mkdtemp(prefix="cuzdan_saglik_test_")
+        self.yol = os.path.join(self.gecici, "cuzdan.db")
+
+    def tearDown(self):
+        shutil.rmtree(self.gecici, ignore_errors=True)
+
+    def _gecerli_db_yaz(self):
+        db = sqlite3.connect(self.yol)
+        db.execute("CREATE TABLE kayitlar (id INTEGER PRIMARY KEY)")
+        db.commit()
+        db.close()
+
+    def test_dosya_yoksa_ilk_kurulum_sayilir(self):
+        """cuzdan.db hiç yok -> temiz kurulum akışı, kurtarma penceresi DEĞİL."""
+        tamam, _ = _db_saglik_kontrolu(self.yol)
+        self.assertTrue(tamam)
+
+    def test_sifir_bayt_dosya_bozuk_sayilir(self):
+        open(self.yol, "wb").close()
+        tamam, gerekce = _db_saglik_kontrolu(self.yol)
+        self.assertFalse(tamam)
+        self.assertIn("0 bayt", gerekce)
+
+    def test_ilk_4kb_sifirlanmis_kopya_bozuk_sayilir(self):
+        self._gecerli_db_yaz()
+        with open(self.yol, "r+b") as f:
+            f.write(b"\x00" * 4096)
+        tamam, _ = _db_saglik_kontrolu(self.yol)
+        self.assertFalse(tamam)
+
+    def test_gecerli_db_tamam_sayilir(self):
+        self._gecerli_db_yaz()
+        tamam, gerekce = _db_saglik_kontrolu(self.yol)
+        self.assertTrue(tamam)
+        self.assertEqual(gerekce, "tamam")
+
+
+class KarantinaTest(unittest.TestCase):
+    """Kabul testi: geri yükleme sonrası bozuk dosya karantinada duruyor,
+    silinmemiş."""
+
+    def setUp(self):
+        self.gecici = tempfile.mkdtemp(prefix="cuzdan_karantina_test_")
+        self.yol = os.path.join(self.gecici, "cuzdan.db")
+        with open(self.yol, "wb") as f:
+            f.write(b"bozuk icerik")
+
+    def tearDown(self):
+        shutil.rmtree(self.gecici, ignore_errors=True)
+
+    def test_bozuk_dosya_silinmez_yeniden_adlandirilir(self):
+        hedef = _bozuk_dosyayi_karantinaya_al(self.yol)
+        self.assertFalse(os.path.exists(self.yol), "orijinal yol artık boş olmalı")
+        self.assertTrue(os.path.exists(hedef), "karantina dosyası var olmalı")
+        self.assertIn("cuzdan.bozuk.", os.path.basename(hedef))
+        with open(hedef, "rb") as f:
+            self.assertEqual(f.read(), b"bozuk icerik")
+
+    def test_ust_uste_karantina_birbirinin_ustune_yazmaz(self):
+        hedef1 = _bozuk_dosyayi_karantinaya_al(self.yol)
+        with open(self.yol, "wb") as f:
+            f.write(b"ikinci bozuk dosya")
+        hedef2 = _bozuk_dosyayi_karantinaya_al(self.yol)
+        self.assertNotEqual(hedef1, hedef2)
+        self.assertTrue(os.path.exists(hedef1))
+        self.assertTrue(os.path.exists(hedef2))
+
+
+class YedekleriListeleTest(unittest.TestCase):
+    def setUp(self):
+        self.gecici = tempfile.mkdtemp(prefix="cuzdan_yedekler_test_")
+        self.eski_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = self.gecici
+
+    def tearDown(self):
+        if self.eski_appdata is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = self.eski_appdata
+        shutil.rmtree(self.gecici, ignore_errors=True)
+
+    def test_bos_klasor_bos_liste_doner(self):
+        self.assertEqual(_yedekleri_listele(), [])
+
+    def test_dosya_adindan_zaman_cozulup_en_yeni_once_gelir(self):
+        klasor = yedek_klasoru()
+        for damga in ("20260101_090000", "20260315_120000"):
+            with open(os.path.join(klasor, f"cuzdan_{damga}.db"), "wb") as f:
+                f.write(b"x" * 100)
+        sonuc = _yedekleri_listele()
+        self.assertEqual(len(sonuc), 2)
+        # en yeni (Mart) önce gelmeli
+        self.assertEqual(sonuc[0][1], datetime(2026, 3, 15, 12, 0, 0))
+        self.assertEqual(sonuc[1][1], datetime(2026, 1, 1, 9, 0, 0))
+        self.assertEqual(sonuc[0][2], 100)
 
 
 if __name__ == "__main__":

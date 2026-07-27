@@ -6,26 +6,37 @@ bir `.exe` olarak dağıtılır.
 
 Kayıt girişi Excel'e benzer: ok tuşlarıyla gezinir, hücreye yazmaya başlayınca
 düzenleme açılır, Enter alt satıra geçer, Ctrl+Z son 500 adımı geri alır,
-Ctrl+A tüm kayıtları seçer, Excel'den kopyalanmış blok tek seferde yapıştırılır.
+Ctrl+Y geri alınanı yineler, Ctrl+A tüm kayıtları seçer, satır numarasına
+Shift+tıklama bir aralığı seçer (toplu silme/kopyalama için), Excel'den
+kopyalanmış blok tek seferde yapıştırılır.
 
 ## Özellikler
 
 - Yıl/ay sekmeleriyle gezinme, "Tüm Yıl" görünümü
-- Tür, kategori ve serbest metin araması (arama tüm kayıtlarda çalışır, 250 ms debounce)
+- Tür, kategori ve serbest metin araması (arama tüm kayıtlarda çalışır, 250 ms debounce, Ctrl+F ile odaklanır)
 - Özelleştirilebilir gelir/gider kategorileri (ekle, sil, yeniden adlandır — kayıtlar da taşınır)
-- Aylık gelir/gider grafiği ve devirli yıllık özet tablosu
-- Excel'e (.xlsx) aktarma
+- Aylık gelir/gider grafiği (trend ve kategori kırılımı arasında geçişli) ve devirli yıllık özet tablosu
+- Sorgu sekmesi: tarih aralığı (takvimle), tür, çoklu kategori, tutar aralığı ve metin filtresi; kayıtlı sorgular
+- Excel'e (.xlsx) aktarma — hem Kayıtlar hem Sorgu sekmesinden
 - Koyu / açık tema
-- Her açılışta otomatik yedek (son 10 yedek saklanır), yedekten geri yükleme
+- Günde bir kez otomatik yedek (son 7 yedek saklanır), yedekten geri yükleme, yedeği dışa aktarma
+- Açılışta veritabanı bozuk bulunursa Kurtarma Modu: bozuk dosya silinmeden karantinaya alınır, bir yedekten geri yüklenebilir
 - Türkçe klavye kod sayfası bozulmalarını (þ→ş, ð→ğ, ý→ı) otomatik onarma
+- Aynı anda tek örnek çalışır (ikinci açılış var olan pencereyi öne getirir)
+
+## Kurulum
+
+Standart Windows kurulumu: program `C:\Program Files\Cuzdan\Cuzdan.exe`
+altına kurulur (yönetici hakkı/UAC gerekir), tüm kullanıcılar için masaüstü
+kısayolu bırakır, Program Ekle/Kaldır'da görünür.
 
 ## Veriler nerede duruyor?
 
     %APPDATA%\Cuzdan\cuzdan.db            veritabanı
     %APPDATA%\Cuzdan\yedekler\            otomatik yedekler
 
-Kurulum yalnızca geçerli kullanıcı kapsamındadır ve programı **kaldırmak
-verileri silmez**.
+Uygulama verisi her zaman geçerli kullanıcının `%APPDATA%` klasöründedir ve
+programı **kaldırmak verileri silmez**.
 
 ## Tutar biçimi
 
@@ -54,6 +65,8 @@ Gereksinimler: Python 3.10+ (tkinter ile birlikte), `pip install -r requirements
 `test_cuzdan.py` saf işlevleri (tutar ayrıştırma, para biçimi, Türkçe
 küçültme) sınar; `test_arayuz.py` gizli bir Tk penceresi ve geçici bir
 veritabanıyla uçtan uca senaryoları sınar (ekranı olmayan ortamda atlanır).
+Her push/PR'da `.github/workflows/test.yml` testleri Windows runner'ında
+coverage ile çalıştırır.
 
 ## Derleme
 

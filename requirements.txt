@@ -8,3 +8,6 @@ openpyxl>=3.1        # Excel (.xlsx) aktarımı
 
 # Yalnızca derleme için:
 pyinstaller>=6.0     # exe üretimi (bkz. yap.py)
+
+# Yalnızca geliştirme/CI için:
+coverage>=7.0        # test kapsam raporu (bkz. .github/workflows/test.yml)

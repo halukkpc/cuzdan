@@ -9,10 +9,11 @@ kendi temiz %APPDATA%\\Cuzdan klasörünü alır. Ekranı olmayan bir ortamda
 """
 
 import os
+import time
 import shutil
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 try:
     import tkinter as tk
@@ -45,6 +46,10 @@ class ArayuzTest(unittest.TestCase):
             @staticmethod
             def showerror(baslik, mesaj, **kw):
                 test.diyaloglar.append(("error", baslik, mesaj))
+
+            @staticmethod
+            def showwarning(baslik, mesaj, **kw):
+                test.diyaloglar.append(("warning", baslik, mesaj))
 
             @staticmethod
             def askyesno(baslik, mesaj, **kw):
@@ -89,7 +94,136 @@ class ArayuzTest(unittest.TestCase):
     def bos_satir(self, sira=0):
         return self.app._veri_satir_sirasi[sira]
 
+    def _excel_disa_aktar_bekle(self, fonksiyon, hedef, sinir_sn=10):
+        """excel_aktar/_sorgu_excel_aktar arka planda bir thread + after()
+        yoklamasıyla çalışır (bkz. _excel_yaz); test, dosya diyaloğunu sahte
+        hedefe yönlendirip iş bitene kadar Tk döngüsünü elle pompalar."""
+        import cuzdan as _c
+
+        class SahteDosyaDiyalogu:
+            @staticmethod
+            def asksaveasfilename(**kw):
+                return hedef
+
+        eski_fd = _c.filedialog
+        _c.filedialog = SahteDosyaDiyalogu
+        try:
+            fonksiyon()
+            baslangic = time.time()
+            while getattr(self.app, "_excel_isliyor", False) and time.time() - baslangic < sinir_sn:
+                self.app.update()
+                time.sleep(0.02)
+        finally:
+            _c.filedialog = eski_fd
+
     # -------------------------------------------------------------- testler
+    def _commiti_patlat(self):
+        """sqlite3.Connection C tipinde olduğundan .commit'i doğrudan
+        monkeypatch edilemiyor (read-only attribute); commit() dışında her
+        şeyi gerçek bağlantıya yönlendiren şeffaf bir vekil ile sarar."""
+        class _PatlayanCommit:
+            def __init__(self, gercek):
+                self._gercek = gercek
+
+            def commit(self):
+                raise RuntimeError("simüle edilmiş disk hatası")
+
+            def __getattr__(self, ad):
+                return getattr(self._gercek, ad)
+
+        gercek = self.app.db
+        self.app.db = _PatlayanCommit(gercek)
+        return gercek
+
+    def test_S53_tekil_kayitta_commit_hatasi_hayalet_giris_birakmaz(self):
+        """S53: Tekil hücre kaydında (batch değil) commit başarısız olursa
+        satir_dbid ve geri-al yığını DB ile tutarsız kalmamalı — DB'de
+        olmayan bir kayda işaret eden "hayalet" bir undo girişi kalmamalı.
+        Önceki davranışta _geri_al_kaydet, commit'ten ÖNCE çağrılıyordu;
+        commit patlarsa bookkeeping geri alınmıyordu."""
+        r = self.bos_satir()
+        self.yaz(r, 1, self.tarih)
+        self.yaz(r, 2, "Gelir")
+        self.yaz(r, 3, "Maaş")
+        self.yaz(r, 4, "")
+        self.yaz(r, 5, "500")
+
+        yigin_uzunlugu_once = len(self.app._geri_al_yigini)
+        gercek_db = self._commiti_patlat()
+        try:
+            self.app._satiri_kaydet(r)
+        finally:
+            self.app.db = gercek_db
+
+        self.assertEqual(len(self.kayitlar()), 0, "commit başarısız oldu, kayıt DB'de olmamalı")
+        self.assertIsNone(self.app.satir_dbid.get(r),
+                          "satir_dbid, DB'de olmayan bir kayda işaret etmemeli")
+        self.assertEqual(len(self.app._geri_al_yigini), yigin_uzunlugu_once,
+                         "başarısız yazma geri-al yığınına hayalet giriş eklememeli")
+        self.assertFalse(self.app.db.in_transaction, "rollback sonrası açık işlem kalmamalı")
+        self.assertTrue(any(d[0] == "error" for d in self.diyaloglar),
+                        "kullanıcıya hata bildirilmeli")
+
+    def test_S53_var_olan_kayitta_commit_hatasi_eski_hali_korur(self):
+        """S53: Var olan bir kaydı güncellerken commit başarısız olursa
+        DB'deki eski değer korunmalı, satir_dbid eski dbid'yi göstermeli."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gelir", "Maaş", "", "500")
+        eski_dbid = self.app.satir_dbid[r]
+
+        self.yaz(r, 5, "999")
+        gercek_db = self._commiti_patlat()
+        try:
+            self.app._satiri_kaydet(r)
+        finally:
+            self.app.db = gercek_db
+
+        self.assertEqual(self.kayitlar()[0][4], 500.0, "eski tutar korunmalı")
+        self.assertEqual(self.app.satir_dbid[r], eski_dbid)
+        self.assertFalse(self.app.db.in_transaction)
+
+    def test_GS09_kilitli_veritabaninda_yazma_zarifce_basarisiz_olur(self):
+        """GS-09: Tekil-örnek kilidi bir şekilde aşılıp aynı db dosyasını
+        başka bir bağlantı/process kilitli tutarsa, gerçek bir
+        sqlite3.OperationalError ('database is locked') fırlar. S53'te
+        RuntimeError SİMÜLE edilmişti — burada GERÇEK bir ikinci sqlite3
+        bağlantısıyla BEGIN EXCLUSIVE kilidi kurup Küme B'nin genel
+        write-failure korumasının bu gerçek istisna türünü de kapsadığını
+        kanıtlıyoruz (uygulama çökmemeli, veri tutarsız kalmamalı)."""
+        import sqlite3
+        import cuzdan as _c
+        r = self.bos_satir()
+        self.yaz(r, 1, self.tarih)
+        self.yaz(r, 2, "Gelir")
+        self.yaz(r, 3, "Maaş")
+        self.yaz(r, 4, "")
+        self.yaz(r, 5, "500")
+
+        yigin_uzunlugu_once = len(self.app._geri_al_yigini)
+        veri_yol = _c.veri_yolu()
+
+        # Varsayılan 5s timeout testi yavaşlatmasın diye kısa timeout'lu taze
+        # bir bağlantıyla app.db'yi geçici değiştiriyoruz.
+        eski_db = self.app.db
+        self.app.db = sqlite3.connect(veri_yol, timeout=0.3)
+        kilitleyici = sqlite3.connect(veri_yol, timeout=0.3)
+        kilitleyici.execute("BEGIN EXCLUSIVE")
+        try:
+            self.app._satiri_kaydet(r)
+        finally:
+            kilitleyici.rollback()
+            kilitleyici.close()
+            self.app.db.close()
+            self.app.db = eski_db
+
+        self.assertEqual(len(self.kayitlar()), 0,
+                         "kilitliyken yazma başarısız olmalı, kayıt oluşmamalı")
+        self.assertIsNone(self.app.satir_dbid.get(r))
+        self.assertEqual(len(self.app._geri_al_yigini), yigin_uzunlugu_once,
+                         "başarısız yazma geri-al yığınına hayalet giriş eklememeli")
+        self.assertTrue(any(d[0] == "error" for d in self.diyaloglar),
+                        "kullanıcıya hata bildirilmeli")
+
     def test_binlik_ayiricili_tutar_dogru_kaydedilir(self):
         """1.0.0'da "12.500" girmek 12,50 ₺ kaydediyordu."""
         r = self.bos_satir()
@@ -143,6 +277,31 @@ class ArayuzTest(unittest.TestCase):
         self.app._geri_al()
         self.assertEqual(len(self.kayitlar()), 1)
 
+    def test_VG19_duzenlenen_satir_silinince_editor_orphan_kalmaz(self):
+        """VG-19: Bir satırın hücresi (örn. Kategori combobox'ı) açık
+        düzenlemedeyken AYNI satır sağ tık → Sil ile silinirse editör
+        widget'ı artık var olmayan bir satıra bağlı 'orphan' kalıp TclError
+        fırlatabilir mi? _kaydi_sil -> yenile() -> listele()'nin İLK satırı
+        _editoru_iptal() olduğundan güvenli olması bekleniyor — bunu
+        varsaymak yerine kanıtlıyoruz."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gelir", "Maaş", "", "85.000")
+
+        self.app._hucre_ac(r, 3)  # Kategori combobox'ını aç, kapatma
+        self.assertIsNotNone(self.app._aktif_ed, "editör açık olmalı")
+        acik_widget = self.app._aktif_ed["widget"]
+
+        self.app._kaydi_sil(r, sor=False)  # aynı satırı, editör açıkken sil
+
+        self.assertIsNone(self.app._aktif_ed, "silme sonrası editör referansı temiz kalmalı")
+        self.assertFalse(acik_widget.winfo_exists(),
+                         "eski editör widget'ı yok edilmiş olmalı, ekranda asılı kalmamalı")
+        self.assertEqual(len(self.kayitlar()), 0)
+
+        # Grid hâlâ tepki veriyor mu (orphan referans yüzünden kilitlenmedi mi)?
+        self.app._geri_al()
+        self.assertEqual(len(self.kayitlar()), 1, "silme sonrası Ctrl+Z hâlâ çalışmalı")
+
     def test_ozet_kartlari(self):
         from cuzdan import para
         self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Kira", "", "13.000,50")
@@ -189,6 +348,68 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual(len(gorunen), 2, "Tüm Yıl iki ayı da göstermeli")
         self.assertEqual(self.app._varsayilan_tarih().year, self.bugun.year)
 
+    def test_yil_degistirip_geri_donunce_secili_ay_hatirlanir(self):
+        """Kullanıcı bir yılda belirli bir ay sekmesindeyken başka bir yıla
+        (özellikle görünür ayı olmayan boş bir gelecek yıla) geçip geri
+        dönerse, o yıldaki EN SON seçili ay geri gelmeli — 'Tüm Yıl'a
+        sıfırlanmamalı. Eskiden secili_ay tek bir global değişkendi; boş bir
+        yıla uğramak onu 0'a düşürüyor ve bu sıfırlanma geri dönüşte de
+        kalıcı oluyordu (hiçbir kural onu geri getirmiyordu)."""
+        temmuz = 7
+        self.app._ay_sec(temmuz)
+        self.assertEqual(self.app.secili_ay, temmuz)
+
+        # '+' ile boş bir gelecek yıl ekle (görünür ayı yok varsayılan olarak)
+        self.app._arti_tiklandi()
+        yeni_yil = self.app.secili_yil
+        self.assertEqual(self.app.ay_gorunur, [], "yeni boş yılda hiç ay görünür olmamalı")
+        self.assertEqual(self.app.secili_ay, 0, "boş yılda ay seçimi 'Tüm Yıl'a düşer (beklenen)")
+
+        # Eski yıla geri dön: Temmuz hatırlanmalı
+        self.app._yil_sec(self.bugun.year)
+        self.assertEqual(self.app.secili_ay, temmuz,
+                         "eski yıla dönünce en son seçili ay geri gelmeli")
+
+        # Yeni (boş) yıla tekrar gidince o yılın kendi durumu (Tüm Yıl) korunmalı
+        self.app._yil_sec(yeni_yil)
+        self.assertEqual(self.app.secili_ay, 0)
+
+    def test_veri_kalmayan_yil_sekmesi_kaldirilir(self):
+        """_yil_dugmesi_ekle salt-ekler, hiç silmez — bir yılın SON kaydı
+        silindiğinde (ör. yanlışlıkla girilip düzeltilen bir tarih) o yılın
+        sekmesi süresiz ekranda asılı kalıyordu. Veri kalmayan, '+' ile de
+        eklenmemiş bir yıl sekmesi bir sonraki yenile()'de kaldırılmalı."""
+        gecmis_yil = self.bugun.year - 1
+        r = self.bos_satir()
+        self.satir_gir(r, f"05.06.{gecmis_yil}", "Gider", "Market", "", "100")
+        self.assertIn(gecmis_yil, self.app.yil_sirasi, "yeni yılın sekmesi eklenmeli")
+
+        # Kayıt geçerli ay/yıl filtresinin dışına düştüğünden ızgaradan kalktı
+        # (bkz. _satiri_kaydet "gorunur" kontrolü) — eski "r" artık geçersiz.
+        # O yıla/aya geçip gerçek satır referansını yeniden alıyoruz.
+        self.app._yil_sec(gecmis_yil)
+        self.app._ay_sec(6)
+        hedef_r = next(rr for rr in self.app._veri_satir_sirasi
+                      if self.app.satir_dbid.get(rr) is not None)
+        self.app._kaydi_sil(hedef_r, sor=False)
+
+        self.assertNotIn(gecmis_yil, self.app.yil_sirasi,
+                         "veri kalmayan, '+' ile eklenmemiş yıl sekmesi kaldırılmalı")
+        # Bugünün yılı her zaman kalmalı
+        self.assertIn(self.bugun.year, self.app.yil_sirasi)
+
+    def test_arti_ile_eklenen_bos_yil_yenile_sonrasi_kalir(self):
+        """'+' ile bilerek eklenmiş boş bir yıl, veri olmasa bile yenile()
+        sonrasında KALDIRILMAMALI — yalnızca kullanıcının kendi sağ tık
+        onayıyla silinebilir (mevcut _yil_sag_tik davranışı korunmalı)."""
+        yeni_yil = self.app.yil_sirasi[-1] + 1
+        self.app._arti_tiklandi()
+        self.assertIn(yeni_yil, self.app.yil_sirasi)
+
+        self.app.yenile()
+        self.assertIn(yeni_yil, self.app.yil_sirasi,
+                      "'+' ile eklenen boş yıl otomatik kaldırılmamalı")
+
     def test_metin_onarimi_bir_kez_calisir(self):
         satir = self.app.db.execute(
             "SELECT deger FROM ayarlar WHERE anahtar='metin_onarim_surum'").fetchone()
@@ -215,6 +436,43 @@ class ArayuzTest(unittest.TestCase):
         self.assertTrue(self.app.durum_etiketi.winfo_exists())
         self.assertTrue(self.app._veri_satir_sirasi)
         self.assertEqual(len(self.kayitlar()), 1)
+
+    def test_ozet_kartlari_pencere_daralinca_esit_kalir(self):
+        """Toplam Gelir/Gider/Bakiye kartları pencere daralıp genişleyince
+        HER ZAMAN eşit genişlikte kalmalı (uniform grid grubu). Önceden
+        pack(side='left', expand=True) kullanılıyordu — alan yetmeyince
+        SON paketlenen (Bakiye) diğerleri doğal genişliğini koruyana kadar
+        orantısız küçülüyordu (ölçülerek doğrulandı: 169/169/32 gibi)."""
+        for genislik in (1400, 1000, 800, 650):
+            self.app.geometry(f"{genislik}x800")
+            self.app.update()
+            g = self.app.l_gelir.master.master.winfo_width()
+            d = self.app.l_gider.master.master.winfo_width()
+            b = self.app.l_bakiye.master.master.winfo_width()
+            self.assertEqual(g, d, f"{genislik}px'te Gelir/Gider eşit olmalı")
+            self.assertEqual(d, b, f"{genislik}px'te Gider/Bakiye eşit olmalı")
+
+    def test_izgara_sutunlari_hepsi_ayni_yonde_tepki_verir(self):
+        """Pencere daralıp genişleyince yalnızca Açıklama DEĞİL, tüm veri
+        sütunları (Tarih/Tür/Kategori/Açıklama/Tutar) birlikte
+        büyüyüp/küçülmeli — IZGARA_KOLONLAR'daki weight artık hepsinde 1."""
+        # izg_canvas'ın <Configure> tabanlı genişlik aktarımı (bkz. __init__)
+        # pencere haritalanmadan (withdraw sonrası) doğru tetiklenmiyor —
+        # deiconify ile ölçüm için geçici olarak görünür yapıyoruz.
+        self.app.deiconify()
+        self.app.geometry("1500x800")
+        self.app.update()
+        genis = [self.app.izgara.grid_bbox(c, 1)[2] for c in range(1, 6)]
+
+        self.app.geometry("950x800")
+        self.app.update()
+        dar = [self.app.izgara.grid_bbox(c, 1)[2] for c in range(1, 6)]
+
+        # Yalnızca Açıklama (indeks 3) değişmiş olması eski (bozuk) davranıştı;
+        # artık en az iki sütun DAHA değişmeli.
+        degisen = sum(1 for g, d in zip(genis, dar) if g != d)
+        self.assertGreater(degisen, 1,
+                           "yalnızca tek bir sütun değil, birden çok sütun tepki vermeli")
 
     def test_kategori_buyuk_kucuk_harf_carpismasi(self):
         """SQLite UNIQUE case-sensitive: 'Market' varken 'market' eskiden
@@ -285,6 +543,100 @@ class ArayuzTest(unittest.TestCase):
         # Tek Ctrl+Z hepsini geri getirir
         self.app._geri_al()
         self.assertEqual(len(self.kayitlar()), 3)
+
+    def test_shift_tikla_satir_araligi_secer(self):
+        """Bir satır numarasına düz tıklayıp başka birine Shift+tıklamak,
+        ikisi arasındaki TÜM satırları 'satir_araligi' kipinde seçmeli —
+        Excel'deki Shift+Click davranışı."""
+        for i in range(5):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+
+        satirlar = list(self.app._veri_satir_sirasi[:5])
+        self.app._aktif_hucre_ayarla(satirlar[1], 1, kip="satir")  # çapa: 2. satır
+        self.app._satir_araligi_tikla(satirlar[3])                # 4. satıra shift+click
+
+        self.assertEqual(self.app._secim_kipi, "satir_araligi")
+        self.assertEqual(self.app._secili_araligi_satirlari, satirlar[1:4],
+                         "2., 3. ve 4. satırlar (ikisi dahil) seçili olmalı")
+
+    def test_shift_tikla_ters_yonde_de_calisir(self):
+        """Çapadan GERİYE doğru Shift+tıklamak da (son satırdan ilk satıra)
+        aynı aralığı seçmeli — yön önemli olmamalı."""
+        for i in range(4):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+        satirlar = list(self.app._veri_satir_sirasi[:4])
+
+        self.app._aktif_hucre_ayarla(satirlar[3], 1, kip="satir")  # çapa: son satır
+        self.app._satir_araligi_tikla(satirlar[0])                 # ilk satıra shift+click
+
+        self.assertEqual(self.app._secili_araligi_satirlari, satirlar[0:4])
+
+    def test_satir_araligi_toplu_silinir_ve_geri_alinir(self):
+        """Shift+Click ile seçilen aralıkta Delete: onaydan sonra SADECE
+        seçili aralıktaki kayıtlar silinmeli, dışındakiler korunmalı; tek
+        Ctrl+Z hepsini tek adımda geri getirmeli."""
+        for i in range(5):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+        satirlar = list(self.app._veri_satir_sirasi[:5])
+        self.assertEqual(len(self.kayitlar()), 5)
+
+        self.app._aktif_hucre_ayarla(satirlar[1], 1, kip="satir")
+        self.app._satir_araligi_tikla(satirlar[3])  # 2.,3.,4. satırlar seçili
+
+        self.diyaloglar.clear()
+        self.app._secimi_temizle()
+
+        self.assertEqual(len(self.kayitlar()), 2, "yalnızca seçili 3 kayıt silinmeli")
+        kalan_aciklamalar = {k[3] for k in self.kayitlar()}
+        self.assertEqual(kalan_aciklamalar, {"kayit 0", "kayit 4"})
+        self.assertTrue(any(t == "askyesno" for t, _, _ in self.diyaloglar),
+                        "toplu silme onay istemeli")
+
+        self.app._geri_al()
+        self.assertEqual(len(self.kayitlar()), 5, "tek Ctrl+Z aralığın tamamını geri getirmeli")
+
+    def test_satir_araligi_kopyalanir(self):
+        """Shift+Click ile seçilen aralıkta Ctrl+C, aralıktaki TÜM satırları
+        (sekme/satır-sonu ayraçlı) panoya kopyalamalı."""
+        for i in range(3):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+        satirlar = list(self.app._veri_satir_sirasi[:3])
+
+        self.app._aktif_hucre_ayarla(satirlar[0], 1, kip="satir")
+        self.app._satir_araligi_tikla(satirlar[2])
+        self.app._hucre_kopyala()
+
+        pano = self.app.clipboard_get().splitlines()
+        self.assertEqual(len(pano), 3)
+        for satir in pano:
+            self.assertEqual(len(satir.split("\t")), 5)
+
+    def test_toplu_silme_commit_hatasinda_hicbir_kayit_silinmez(self):
+        """Toplu silme (Shift+Click aralığı ya da Ctrl+A) sırasında commit
+        başarısız olursa (_toplu_islem koruması) HİÇBİR kayıt silinmemeli —
+        ya hepsi ya hiçbiri. _hepsini_sil eskiden bu korumaya sahip
+        değildi; artık paylaşılan _secili_satirlari_sil üzerinden geçiyor."""
+        for i in range(3):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"kayit {i}", "10")
+        self.assertEqual(len(self.kayitlar()), 3)
+
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hepsini_sec()
+
+        gercek_db = self._commiti_patlat()
+        try:
+            self.app._secimi_temizle()
+        finally:
+            self.app.db = gercek_db
+
+        self.assertEqual(len(self.kayitlar()), 3, "commit başarısız oldu, hiçbir kayıt silinmemeli")
+        self.assertFalse(self.app.db.in_transaction)
+        self.assertTrue(any(d[0] == "error" for d in self.diyaloglar))
 
     def test_kaydedilmeyen_temizlik_alakasiz_islemi_geri_almaz(self):
         """Hücreyi Delete ile temizlemek satırı geçersiz bırakırsa veritabanı
@@ -394,6 +746,28 @@ class ArayuzTest(unittest.TestCase):
         for s in satirlar:
             self.assertEqual(len(s.split("\t")), 5)
 
+    def test_S49_disa_aktarimda_formul_enjeksiyonu_zararsizlastirilir(self):
+        """S49: Açıklaması "=" ile başlayan bir kayıt Excel'e aktarılırsa,
+        openpyxl bir string "=" ile başladığında hücreyi otomatik FORMÜL
+        tipine (data_type='f') çeviriyor — dosya kullanıcı tarafından
+        Excel'de açıldığında bu içerik ÇALIŞTIRILABİLİR (klasik CSV/XLSX
+        injection). Kanıtladım: openpyxl'e "'=1+1" (önünde tek tırnak)
+        yazılırsa data_type='s' (düz metin) olarak kalıyor — OWASP CSV
+        Injection önerisiyle aynı zararsızlaştırma."""
+        self.satir_gir(self.bos_satir(), self.tarih, "Gider", "Market",
+                       "=1+1", "50")
+        hedef = os.path.join(self.gecici, "disa.xlsx")
+        self._excel_disa_aktar_bekle(self.app.excel_aktar, hedef)
+
+        from openpyxl import load_workbook
+        wb = load_workbook(hedef)
+        ws = wb.active
+        hucre = ws.cell(row=2, column=4)  # 1. satır başlık, 2. satır ilk kayıt
+        self.assertNotEqual(hucre.data_type, "f",
+                            "açıklama Excel'de formül olarak yorumlanabilir bir tipte yazılmamalı")
+        self.assertTrue(str(hucre.value).startswith("'"),
+                        "tehlikeli önek tek tırnakla zararsızlaştırılmalı")
+
     def test_yedek_disa_aktarma(self):
         """⬇ Dışa Aktar: güncel veritabanının kayıtlarını içeren geçerli bir
         kopya kullanıcının seçtiği yola yazılmalı."""
@@ -423,6 +797,85 @@ class ArayuzTest(unittest.TestCase):
         finally:
             kopya.close()
         self.assertEqual(n, 1, "kopya güncel kaydı içermeli")
+
+    def test_gunde_bir_kez_yedek_alinir(self):
+        """Kabul ölçütü: aynı gün içinde _yedek_al() birden çok kez
+        çağrılması (aç/kapa döngüleri) ikinci bir dosya ÜRETMEMELİ."""
+        import glob
+        import cuzdan as _c
+        bugun = date.today().strftime("%Y%m%d")
+        kalip = os.path.join(_c.yedek_klasoru(), f"cuzdan_{bugun}_*.db")
+        # setUp sırasında Cuzdan() kurulurken zaten bir yedek alınmış olmalı
+        self.assertEqual(len(glob.glob(kalip)), 1)
+        self.app._yedek_al()
+        self.app._yedek_al()
+        self.assertEqual(len(glob.glob(kalip)), 1,
+                         "aynı gün ikinci/üçüncü çağrı yeni dosya üretmemeli")
+
+    def test_son_7_yedek_tutulur(self):
+        """Kabul ölçütü: rotasyon sonrası en fazla 7 yedek dosyası kalmalı."""
+        import glob
+        import cuzdan as _c
+        klasor = _c.yedek_klasoru()
+        # setUp sırasında bugüne ait 1 yedek zaten var; 8 tane daha ESKİ
+        # tarihli sahte yedek ekleyip toplam 9 dosya oluşturalım
+        for i in range(8):
+            gun = date.today() - timedelta(days=i + 1)
+            damga = gun.strftime("%Y%m%d") + f"_{i:02d}0000"
+            with open(os.path.join(klasor, f"cuzdan_{damga}.db"), "wb") as f:
+                f.write(b"x")
+        self.assertEqual(len(glob.glob(os.path.join(klasor, "cuzdan_*.db"))), 9)
+        self.app._yedek_al()
+        kalan = glob.glob(os.path.join(klasor, "cuzdan_*.db"))
+        self.assertEqual(len(kalan), 7, "yalnızca son 7 yedek kalmalı")
+
+    def test_pragma_degerleri_loglaniyor(self):
+        """Kabul ölçütü: açılışta GERÇEK pragma değerleri (varsayım değil)
+        sorgulanıp hata.log'a yazılmalı."""
+        import cuzdan as _c
+        log_yolu = os.path.join(_c.veri_klasoru(), "hata.log")
+        onceki_boy = os.path.getsize(log_yolu) if os.path.exists(log_yolu) else 0
+        self.app._pragma_denetle_logla()
+        with open(log_yolu, encoding="utf-8") as f:
+            f.seek(onceki_boy)
+            yeni_icerik = f.read()
+        self.assertIn("pragma:", yeni_icerik)
+        self.assertIn("journal_mode=", yeni_icerik)
+        self.assertIn("synchronous=", yeni_icerik)
+        self.assertIn("foreign_keys=", yeni_icerik)
+
+    def test_esizamanli_yazma_sirasinda_yedek_tutarli_kaliyor(self):
+        """Kabul testi: kaynak bağlantıda commit edilmemiş bir işlem AÇIKKEN
+        _db_yedekle_dosyaya çağrılırsa KİLİTLENMEMELİ (canlı doğrulandı:
+        self.db.backup(), açık işlem varken çağrılırsa SQLite içeride
+        SQLITE_BUSY'yi süresiz yeniden deneyip uygulamayı tamamen
+        kilitleyebiliyordu — _db_yedekle_dosyaya artık önce commit ederek
+        bunu engelliyor). Üretilen yedek quick_check'ten geçmeli ve normal
+        commit akışına uygun olarak İKİ kaydı da içermeli."""
+        import sqlite3
+        self.app.db.execute(
+            "INSERT INTO kayitlar (tarih,tur,kategori,aciklama,tutar) "
+            "VALUES ('2026-01-01','Gelir','Maaş','',1000)")
+        self.app.db.commit()
+        # commit EDİLMEMİŞ ikinci bir yazma açık kalsın
+        self.app.db.execute(
+            "INSERT INTO kayitlar (tarih,tur,kategori,aciklama,tutar) "
+            "VALUES ('2026-01-02','Gider','Market','',50)")
+        self.assertTrue(self.app.db.in_transaction)
+
+        hedef = os.path.join(self.gecici, "esizamanli_yedek.db")
+        self.app._db_yedekle_dosyaya(hedef)  # kilitlenmemeli
+
+        self.assertFalse(self.app.db.in_transaction,
+                         "yedek almadan önce açık işlem otomatik commit edilmeli")
+        kopya = sqlite3.connect(hedef)
+        try:
+            sonuc = kopya.execute("PRAGMA quick_check").fetchone()
+            sayi = kopya.execute("SELECT COUNT(*) FROM kayitlar").fetchone()[0]
+        finally:
+            kopya.close()
+        self.assertEqual(sonuc[0], "ok", "yedek bozuk olmamalı")
+        self.assertEqual(sayi, 2, "önce commit edildiği için iki kayıt da yedekte olmalı")
 
     def test_geri_yukleme_geri_alma_gecmisini_temizler(self):
         """Yedekten geri yükleme sonrası Ctrl+Z, ESKİ veritabanına ait
@@ -524,6 +977,207 @@ class ArayuzTest(unittest.TestCase):
                          "kopuk Ctrl+Y eski kaydı geri getirmemeli")
         self.assertEqual(self.kayitlar()[0][2], "Maaş")
 
+    def test_oturum_kapanisinda_wm_save_yourself_kapatir(self):
+        """Kabul testi: Windows oturum kapatma/yeniden başlatma penceremize
+        WM_DELETE_WINDOW DEĞİL WM_QUERYENDSESSION gönderir; Tk bunu (bkz.
+        win/tkWinWm.c) ayrı bir "WM_SAVE_YOURSELF" protokolüne çevirir. Bu
+        protokole _kapat bağlı olmazsa oturum kapanışında açık düzenleme
+        commit edilmez, kapanış yedeği alınmaz, DB düzgün kapanmaz."""
+        komut = self.app.protocol("WM_SAVE_YOURSELF")
+        self.assertTrue(komut, "WM_SAVE_YOURSELF için bir işleyici kayıtlı olmalı")
+
+        self.app.tk.call(komut)  # gerçek işleyiciyi (_kapat) tetikler
+
+        with self.assertRaises(Exception):
+            self.app.db.execute("SELECT 1")  # _kapat db.close() çağırmış olmalı
+
+    def test_S30_coklu_satir_iceren_tirnakli_hucre_tek_kayit_olarak_yapistirilir(self):
+        """S30: Excel, Alt+Enter ile çok satırlı yazılmış bir hücreyi panoya
+        ÇİFT TIRNAK içinde koyar (embedded \\r\\n tırnağın İÇİNDE kalır).
+        Elle splitlines() bunu farkında olmadan 3 ayrı ızgara satırına
+        bölüyordu — csv.reader (tab ayraçlı, tırnak duyarlı) tek hücrenin
+        tek kayıt olarak kalmasını sağlamalı."""
+        blok = f'{self.tarih}\tGider\tMarket\t"satır1\r\nsatır2\r\nsatır3"\t50\r\n'
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 1,
+                         "tek hücredeki çok satırlı içerik TEK kayıt olarak kalmalı")
+        self.assertEqual(self.kayitlar()[0][3], "satır1\nsatır2\nsatır3")
+        self.assertEqual(self.kayitlar()[0][4], 50.0)
+
+    def test_S50_tirnak_ve_virgul_iceren_aciklama_dogru_ayristirilir(self):
+        """S50: Açıklamada hem virgül hem çift tırnak varsa Excel alanı
+        tırnak içine alıp içerideki tırnakları ikileştirir (RFC4180 usulü).
+        Elle split('\\t') bunu çözemiyor, tırnakları olduğu gibi (kaçırılmamış)
+        bırakıyordu."""
+        blok = f'{self.tarih}\tGider\tMarket\t"İstanbul, ""kira"" ödemesi"\t50'
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 1)
+        self.assertEqual(self.kayitlar()[0][3], 'İstanbul, "kira" ödemesi')
+
+    def test_S48_disa_aktarilan_gider_tam_satir_geri_yapistirilinca_gider_kalir(self):
+        """S48: excel_aktar Gider'i xlsx'e NEGATİF sayı yazar (bkz. _excel_yaz:
+        `tutar if tur=="Gelir" else -tutar`). Kullanıcı bu satırı Excel'de
+        kopyalayıp TAM SATIR olarak (Tür sütunu DAHİL, S15'ten farklı olarak)
+        geri yapıştırırsa: Tür aynı pasteteki "Gider" değeriyle birlikte
+        geldiğinden işaret-tür TUTARLI'dır ve satır Gider/500 olarak
+        kaydedilmeli — S15'teki gibi tümden reddedilmemeli."""
+        blok = f"{self.tarih}\tGider\tMarket\t\t-500"
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 1,
+                         "işaret Tür'le tutarlı: satır kaydedilmeli")
+        self.assertEqual(self.kayitlar()[0][1], "Gider")
+        self.assertEqual(self.kayitlar()[0][4], 500.0)
+
+    def test_S15_hala_gecerli_tur_dokunulmadan_isaretli_tutar_reddedilir(self):
+        """S15 regresyon kontrolü: Cluster C, tutar_coz'un işaret davranışını
+        DEĞİŞTİRDİ (artık ASCII "-" de tekrar kabul ediliyor, ama anlam
+        kontrolü satır seviyesine taşındı). Yalnızca Tutar hücresine
+        (Tür'e dokunmadan) işaretli bir değer yapıştırmak hâlâ reddedilmeli."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gelir", "Maaş", "", "500")
+
+        self.app.clipboard_clear()
+        self.app.clipboard_append("-999")
+        self.app.update()
+        self.app._aktif_hucre_ayarla(r, 5)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(self.kayitlar()[0][4], 500.0,
+                         "Tür'le tutarsız işaret reddedilip eski değer korunmalı")
+
+    def test_DIAG2_mevcut_kayitlar_varken_arada_ay_disi_veri_bozulmuyor(self):
+        """TEŞHİS 2: Önceden GERÇEK kayıtlar varken (blank olmayan satırlar),
+        yapıştırma bloğunun ORTASINDA ay-dışı bir satır olursa ve bu satır
+        yenile()'yi tetiklerse, döngünün SONRAKİ satırları (baslangic+dr ile
+        hesaplanan, artık YENİDEN KURULMUŞ _veri_satir_sirasi üzerinde stale
+        bir indeks) var olan bir kaydın üzerine mi yazıyor, yoksa doğru boş
+        satıra mı gidiyor? Veri bütünlüğünü (kayıp/üzerine yazma/kopya var
+        mı) doğrudan kontrol ediyoruz."""
+        # Önce 2 gerçek kayıt (mevcut ay içinde) oluştur
+        self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Market", "ONCEDEN_1", "11")
+        self.satir_gir(self.bos_satir(1), self.tarih, "Gider", "Market", "ONCEDEN_2", "22")
+        self.assertEqual(len(self.kayitlar()), 2)
+
+        farkli_ay = f"05.01.{self.bugun.year}" if self.bugun.month != 1 else f"05.02.{self.bugun.year}"
+        # Aktif hücreyi ilk BOŞ satıra taşı (2 gerçek kayıttan sonrası)
+        bos_r = self.app._veri_satir_sirasi[2]
+        self.app._aktif_hucre_ayarla(bos_r, 1)
+
+        blok = "\r\n".join([
+            f"{self.tarih}\tGider\tMarket\tYENI_1\t100",
+            f"{self.tarih}\tGider\tMarket\tYENI_2\t200",
+            f"{farkli_ay}\tGider\tMarket\tYENI_3_AYDISI\t300",  # ortada, rebuild tetikler
+            f"{self.tarih}\tGider\tMarket\tYENI_4\t400",
+            f"{self.tarih}\tGider\tMarket\tYENI_5\t500",
+        ])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._hucre_yapistir()
+
+        # Ay-dışı kayıt DB'de var ama görünmüyor; tüm DB'yi sorgula
+        tum = self.app.db.execute(
+            "SELECT aciklama, tutar FROM kayitlar ORDER BY id").fetchall()
+        with open("_diag2_sonuc.txt", "w", encoding="utf-8") as f:
+            f.write(f"toplam_kayit={len(tum)}\n")
+            for row in tum:
+                f.write(repr(row) + "\n")
+
+        beklenen = {"ONCEDEN_1": 11.0, "ONCEDEN_2": 22.0, "YENI_1": 100.0,
+                   "YENI_2": 200.0, "YENI_3_AYDISI": 300.0, "YENI_4": 400.0,
+                   "YENI_5": 500.0}
+        gercek = {ac: tt for ac, tt in tum}
+        self.assertEqual(len(tum), 7, f"7 kayıt olmalı, {len(tum)} var — veri kaybı/kopya riski")
+        self.assertEqual(gercek, beklenen,
+                         "hiçbir kayıt kaybolmamalı/üzerine yazılmamalı/karışmamalı")
+
+    def test_DIAG3_var_olan_satirlarin_ustune_yapistirmada_arada_ay_disi(self):
+        """TEŞHİS 3: Yapıştırma VAR OLAN (blank olmayan) satırların üzerine
+        başlarsa (baslangic < mevcut eşleşen kayıt sayısı) ve blokta ortada
+        ay-dışı bir satır varsa — DIAG2'deki 'baslangic >= eşleşen sayısı'
+        güvenlik koşulu artık sağlanmıyor. Bu durumda gerçek bir üzerine
+        yazma/kayıp riski var mı, doğrudan kontrol ediyoruz."""
+        for i in range(4):
+            self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
+                           f"ONCEDEN_{i}", str(10 + i))
+        self.assertEqual(len(self.kayitlar()), 4)
+
+        farkli_ay = f"05.01.{self.bugun.year}" if self.bugun.month != 1 else f"05.02.{self.bugun.year}"
+        # Yapıştırmayı VAR OLAN 1. satırın üzerinden başlat (baslangic=0 < M=4)
+        ilk_r = self.app._veri_satir_sirasi[0]
+        self.app._aktif_hucre_ayarla(ilk_r, 1)
+
+        blok = "\r\n".join([
+            f"{self.tarih}\tGider\tMarket\tUSTUNE_0\t100",
+            f"{self.tarih}\tGider\tMarket\tUSTUNE_1\t200",
+            f"{farkli_ay}\tGider\tMarket\tUSTUNE_2_AYDISI\t300",
+            f"{self.tarih}\tGider\tMarket\tUSTUNE_3\t400",
+        ])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._hucre_yapistir()
+
+        tum = self.app.db.execute(
+            "SELECT aciklama, tutar FROM kayitlar ORDER BY id").fetchall()
+        with open("_diag3_sonuc.txt", "w", encoding="utf-8") as f:
+            f.write(f"toplam_kayit={len(tum)}\n")
+            for row in tum:
+                f.write(repr(row) + "\n")
+        # 4 var olan satır ÜZERİNE yapıştırıldığından (yeni satır eklenmez,
+        # UPDATE olur), toplam kayıt SAYISI hâlâ 4 olmalı; ama İÇERİK
+        # ONCEDEN_* yerine USTUNE_* olmalı ve hiçbiri kaybolmamalı/karışmamalı.
+        gercek = {ac: tt for ac, tt in tum}
+        self.assertEqual(len(tum), 4, f"4 kayıt olmalı, {len(tum)} var")
+        beklenen = {"USTUNE_0": 100.0, "USTUNE_1": 200.0,
+                   "USTUNE_2_AYDISI": 300.0, "USTUNE_3": 400.0}
+        self.assertEqual(gercek, beklenen,
+                         "üzerine yapıştırmada da hiçbir satır kaybolmamalı/karışmamalı")
+
+    def test_DIAG_yapistirmada_arada_ay_disi_satir_yenile_tetikler(self):
+        """TEŞHİS: bir yapıştırma bloğunda ARA bir satırın tarihi geçerli ay/yıl
+        filtresinin dışına düşerse, _satiri_kaydet o satır için self.yenile()
+        çağırır (bkz. 'Kayıt Kaydedildi ... listeden kaldırıldı'). Bu, TÜM
+        ızgarayı yıkıp yeniden kurar ve _veri_satir_sirasi'ni sıfırdan
+        oluşturur. _hucre_yapistir döngüsü ise 'baslangic' (döngü başında BİR
+        KEZ hesaplanan indeks) ile hâlâ ESKİ listeye göre pozisyon hesaplıyor
+        — sonraki satırlar için YANLIŞ 'r' token'larına yazma riski var mı?"""
+        farkli_ay = f"05.01.{self.bugun.year}" if self.bugun.month != 1 else f"05.02.{self.bugun.year}"
+        blok = "\r\n".join([
+            f"{farkli_ay}\tGider\tMarket\tay_disi\t25",       # 1. satır: ay dışı -> yenile() tetikler
+            f"{self.tarih}\tGider\tKira\tay_ici_1\t100",       # 2. satır: mevcut ayda
+            f"{self.tarih}\tGelir\tMaaş\tay_ici_2\t200",       # 3. satır: mevcut ayda
+        ])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        k = self.kayitlar()
+        with open("_diag_sonuc.txt", "w", encoding="utf-8") as f:
+            f.write(f"kayit_sayisi={len(k)}\n")
+            for row in k:
+                f.write(repr(row) + "\n")
+        self.assertEqual(len(k), 3, k)
+        aciklamalar = {r[3] for r in k}
+        self.assertEqual(aciklamalar, {"ay_disi", "ay_ici_1", "ay_ici_2"})
+
     def test_cok_satirli_yapistirma(self):
         """Excel'den kopyalanmış 3×5 blok aktif hücreden başlayıp yerleşmeli,
         tümü tek geri alma grubu olmalı."""
@@ -545,9 +1199,90 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual(k[1][4], 12500.0, "binlik ayırıcı doğru yorumlanmalı")
         self.assertEqual(k[2][4], 85000.5)
 
+    def test_IE10_buyuk_yapistirma_onay_ister_reddedilince_islenmez(self):
+        """IE-10: Izgara sanallaştırma kullanmadığından çok büyük bir
+        yapıştırma arayüzü dondurabilir. Blok, geçici üst sınırı aşarsa
+        onay istenmeli; kullanıcı reddederse HİÇBİR satır işlenmemeli
+        (Küme F'nin render kırpmasından farklı olarak burada veri kaybı
+        riski olduğundan sessiz kırpma değil, onay isteniyor)."""
+        import cuzdan as _c
+        self.app.GORUNTULENECEK_SATIR_UST_SINIRI = 2  # testte hızlı tetiklemek için
+        blok = "\r\n".join([f"{self.tarih}\tGider\tMarket\tk{i}\t{10 + i}"
+                            for i in range(3)])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+
+        # setUp zaten _c.messagebox'ı SessizMesajKutusu ile değiştirmişti
+        # (askyesno varsayılan True döner); burada yalnızca o TEK metodu
+        # geçici olarak False dönecek şekilde değiştiriyoruz.
+        sessiz = _c.messagebox
+        eski_askyesno = sessiz.askyesno
+        sessiz.askyesno = staticmethod(lambda *a, **kw: False)
+        try:
+            self.app._hucre_yapistir()
+        finally:
+            sessiz.askyesno = eski_askyesno
+
+        self.assertEqual(len(self.kayitlar()), 0, "onay reddedilince hiçbir satır işlenmemeli")
+
+    def test_IE10_buyuk_yapistirma_onaylaninca_normal_islenir(self):
+        """IE-10 (devamı): kullanıcı onaylarsa büyük blok normal şekilde,
+        veri kaybı olmadan işlenmeli."""
+        self.app.GORUNTULENECEK_SATIR_UST_SINIRI = 2
+        blok = "\r\n".join([f"{self.tarih}\tGider\tMarket\tk{i}\t{10 + i}"
+                            for i in range(3)])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+
+        self.app._hucre_yapistir()  # SessizMesajKutusu.askyesno varsayılan True döner
+
+        self.assertEqual(len(self.kayitlar()), 3, "onaylanınca tüm satırlar işlenmeli")
+
         # Tek Ctrl+Z tüm bloğu geri alır
         self.app._geri_al()
         self.assertEqual(len(self.kayitlar()), 0)
+
+    def test_yapistirma_ortada_hata_hicbir_satir_kalmaz(self):
+        """Kabul testi: 3 satırlık yapıştırmada 2. satırın kaydı sırasında
+        beklenmeyen bir istisna çıkarsa DB'de HİÇBİR satır kalmamalı (ne
+        1. satır ne 3.) — ya hepsi ya hiçbiri. Önceki davranışta her satır
+        kendi commit'ini yaptığından 1. satır kalıcı olarak kaydedilip
+        yarım/tutarsız bir sonuç bırakıyordu."""
+        blok = "\r\n".join([
+            f"{self.tarih}\tGider\tMarket\tbirinci\t25",
+            f"{self.tarih}\tGider\tKira\tikinci\t50",
+            f"{self.tarih}\tGelir\tMaaş\tucuncu\t75",
+        ])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+
+        orijinal = self.app._satiri_kaydet
+        cagri_sayaci = {"n": 0}
+
+        def bozuk_kaydet(r):
+            cagri_sayaci["n"] += 1
+            if cagri_sayaci["n"] == 2:
+                raise RuntimeError("simüle edilmiş beklenmeyen hata")
+            return orijinal(r)
+
+        self.app._satiri_kaydet = bozuk_kaydet
+        try:
+            self.app._hucre_yapistir()
+        finally:
+            self.app._satiri_kaydet = orijinal
+
+        self.assertEqual(len(self.kayitlar()), 0,
+                          "hata çıkınca hiçbir satır kalıcı kaydedilmemeli")
+        self.assertFalse(self.app.db.in_transaction,
+                          "rollback sonrası açık işlem kalmamalı")
+        self.assertFalse(self.app._toplu_yazim,
+                          "hata sonrası ara-commit bayrağı sıfırlanmalı")
 
     def test_yapistirma_gecersiz_hucreyi_atlar(self):
         """Blokta geçersiz bir tur ("Randıman") olsa bile diğerleri kaydedilir."""
@@ -561,6 +1296,70 @@ class ArayuzTest(unittest.TestCase):
         # Geçersiz tür kaydedilmez, satır işaretli kalır
         self.assertEqual(len(self.kayitlar()), 0)
         self.assertIn(self.bos_satir(0), self.app._gecersiz_satirlar)
+
+    def test_S02_S33_yapistirmada_gecersiz_kategori_reddedilir(self):
+        """S02/S33: Kategori hücresine pano üzerinden var olmayan bir
+        kategori adı yapıştırılırsa kaydedilmemeli. Önceki davranışta
+        _yapistir_hucre_degeri kategori için hiç doğrulama yapmıyordu —
+        "yalnızca listeden seçilebilir" kuralı (readonly combobox) paste
+        yoluyla tamamen atlatılabiliyordu."""
+        blok = f"{self.tarih}\tGelir\tOlmayanKategori\t\t500"
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 0, "var olmayan kategori kaydedilmemeli")
+        self.assertIn(self.bos_satir(0), self.app._gecersiz_satirlar)
+
+    def test_S45_tur_degisince_uyumsuz_kategori_reddedilir(self):
+        """S45: Bir Gelir kaydının Kategorisi ("Maaş") değiştirilmeden Tür'ü
+        Gider'e çevrilirse satır kaydedilmemeli — Kategori her zaman geçerli
+        Tür'ün kategori listesine ait olmalı. Önceki davranışta
+        _satiri_kaydet bu eşleşmeyi hiç kontrol etmiyordu."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gelir", "Maaş", "", "500")
+        self.assertEqual(len(self.kayitlar()), 1)
+
+        self.yaz(r, 2, "Gider")  # Kategoriye dokunmadan yalnızca Tür'ü değiştir
+        self.app._satiri_kaydet(r)
+
+        self.assertEqual(self.kayitlar()[0][1], "Gelir",
+                          "uyumsuz tür/kategori kombinasyonu kaydedilmemeli")
+        self.assertIn(r, self.app._gecersiz_satirlar)
+
+    def test_S15_negatif_isaretli_tutar_yapistirmasi_reddedilir(self):
+        """S15/S48: Tutar hücresine yalnızca negatif işaretli bir değer
+        yapıştırılırsa (örn. Excel'den dışa aktarılan bir Gider'in "-999,00"
+        gösterimi) işaret sessizce silinip Gelir olarak kaydedilmemeli."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gelir", "Maaş", "", "500")
+
+        self.app.clipboard_clear()
+        self.app.clipboard_append("-999")
+        self.app.update()
+        self.app._aktif_hucre_ayarla(r, 5)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(self.kayitlar()[0][4], 500.0,
+                          "işaretli tutar reddedilip eski değer korunmalı")
+
+    def test_S23_aciklamadaki_kontrol_karakteri_temizlenir(self):
+        """S23: Panodan gelen NUL/kontrol karakterleri açıklama alanında
+        olduğu gibi veritabanına yazılmamalı, sessizce temizlenmeli."""
+        blok = f"{self.tarih}\tGider\tMarket\taç\x00ıklama\x07\t50"
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 1)
+        aciklama = self.kayitlar()[0][3]
+        self.assertNotIn("\x00", aciklama)
+        self.assertNotIn("\x07", aciklama)
+        self.assertEqual(aciklama, "açıklama")
 
     def test_kategori_sag_tik_menusu(self):
         """Sağ tık menüsü var, Düzenle komutuyla yeniden adlandırmayı çağırıyor
@@ -663,6 +1462,146 @@ class ArayuzTest(unittest.TestCase):
         # olarak işaretlenmemeli (yeni boş satır, eksik alanlar olağan)
         self.assertEqual(len(self.kayitlar()), 0)
         self.assertNotIn(r, self.app._gecersiz_satirlar)
+
+    def test_tarih_cift_tiklayinca_bugunun_tarihi_girilir(self):
+        """1) Tarih hücresine çift tıklayınca, hücrede daha önce başka bir
+        tarih olsa bile günün tarihi girilmeli (varsayılan yıl/ay sekmesine
+        göre değişen _varsayilan_tarih DEĞİL, gerçek bugün). Başlangıç
+        tarihi bilerek AYNI ay içinde ama farklı bir gün seçildi — farklı
+        aya taşan bir tarih _satiri_kaydet'te satırı filtre dışına atıp
+        yenile() tetikler, bu da "r" satır konumunu geçersiz kılardı."""
+        farkli_gun = 1 if self.bugun.day != 1 else 2
+        baslangic = self.bugun.replace(day=farkli_gun).strftime("%d.%m.%Y")
+        r = self.bos_satir()
+        self.satir_gir(r, baslangic, "Gider", "Market", "", "50")
+        self.assertNotEqual(self.kayitlar()[0][0], date.today().isoformat())
+
+        self.app._tarih_cift_tikla(r, 1)
+        self.assertEqual(self.app._aktif_ed["widget"].get(),
+                         date.today().strftime("%d.%m.%Y"))
+        self.app._editoru_bitir()
+        self.assertEqual(self.kayitlar()[0][0], date.today().isoformat())
+
+    def test_tarih_hucresine_harf_girilemez(self):
+        """2) Tarih hücresine klavyeden harf/simge yazılamamalı — tuş
+        düzeyinde engellenmeli (tutar hücresiyle aynı kural)."""
+        r = self.bos_satir()
+        self.app._hucre_ac(r, 1)
+        w = self.app._aktif_ed["widget"]
+        w.delete(0, "end")
+        self.assertTrue(self.app._tarih_gecerli("12"))
+        self.assertFalse(self.app._tarih_gecerli("12a"))
+        self.assertFalse(self.app._tarih_gecerli("harf"))
+        self.assertFalse(self.app._tarih_gecerli("12/07"))
+
+    def test_tarih_hucresi_yalnizca_rakam_ve_nokta_kabul_eder(self):
+        """3) Tarih hücresi yalnızca rakam ve GG.AA.YYYY ayırıcısı noktayı
+        kabul eder; ara yazım değerlerine (tek nokta, iki nokta) izin
+        verilmeli, üçüncü noktaya izin verilmemeli."""
+        self.assertTrue(self.app._tarih_gecerli(""))
+        self.assertTrue(self.app._tarih_gecerli("27"))
+        self.assertTrue(self.app._tarih_gecerli("27."))
+        self.assertTrue(self.app._tarih_gecerli("27.07.2026"))
+        self.assertFalse(self.app._tarih_gecerli("27.07.20.26"))
+
+    def test_sacma_yil_reddedilir(self):
+        """4) 1900 ya da 2100 gibi makul olmayan bir yıl girilirse satır
+        reddedilmeli — biçim doğru olsa bile."""
+        r = self.bos_satir()
+        self.satir_gir(r, "01.01.1900", "Gider", "Market", "", "50")
+        self.assertEqual(len(self.kayitlar()), 0, "1900 yılı reddedilmeli")
+        self.assertIn(r, self.app._gecersiz_satirlar)
+
+        self.yaz(r, 1, "01.01.2100")
+        self.app._satiri_kaydet(r)
+        self.assertEqual(len(self.kayitlar()), 0, "2100 yılı reddedilmeli")
+        self.assertIn(r, self.app._gecersiz_satirlar)
+
+        # Makul bir yıl (bugün) her zamanki gibi kabul edilmeli
+        self.yaz(r, 1, self.tarih)
+        self.app._satiri_kaydet(r)
+        self.assertEqual(len(self.kayitlar()), 1)
+
+    def test_gecersiz_tarih_girilince_uyari_penceresi_cikar(self):
+        """Saçma sapan bir tarih (biçimsiz ya da tarih olmayan bir rakam
+        grubu) girilirse pasif kırmızı işaretin YANI SIRA bir uyarı
+        penceresi de çıkmalı — kullanıcı bunu gözden kaçırmamalı."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "", "50")
+        self.assertEqual(len(self.diyaloglar), 0)
+
+        # Tarih olmayan bir rakam grubu (ne gün/ay/yıl olarak ayrıştırılabilir)
+        self.yaz(r, 1, "99.99.9999")
+        self.app._satiri_kaydet(r)
+        self.assertEqual(len(self.kayitlar()), 1, "eski değer korunmalı")
+        uyarilar = [d for d in self.diyaloglar if d[0] == "warning"]
+        self.assertEqual(len(uyarilar), 1, "geçersiz tarih için tam olarak bir uyarı çıkmalı")
+        self.assertEqual(uyarilar[0][1], "Geçersiz Tarih")
+
+    def test_sacma_yil_girilince_uyari_penceresi_cikar(self):
+        """1900/2100 gibi biçimi doğru ama yılı saçma bir tarih de aynı
+        şekilde uyarı penceresi çıkarmalı."""
+        r = self.bos_satir()
+        self.satir_gir(r, self.tarih, "Gider", "Market", "", "50")
+
+        self.yaz(r, 1, "01.01.1900")
+        self.app._satiri_kaydet(r)
+        uyarilar = [d for d in self.diyaloglar if d[0] == "warning"]
+        self.assertEqual(len(uyarilar), 1)
+        self.assertIn("1900", uyarilar[0][2])
+
+    def test_yapistirmada_gecersiz_tarih_tek_ozet_uyarida_toplanir(self):
+        """Toplu yapıştırmada geçersiz tarihli satırlar için HER biri için
+        ayrı bir modal pencere açılmaz (büyük bir blokta arayüzü kilitlerdi);
+        bunun yerine döngü bitince tüm etkilenen ızgara satır numaralarını
+        listeleyen TEK bir özet uyarı penceresi çıkar."""
+        blok = f"{self.tarih}\tGider\tMarket\t\t50\r\n32.13.2026\tGider\tMarket\t\t50"
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 1, "yalnızca geçerli satır kaydedilmeli")
+        uyarilar = [d for d in self.diyaloglar if d[0] == "warning"]
+        self.assertEqual(len(uyarilar), 1, "tek bir özet uyarı penceresi çıkmalı")
+        self.assertEqual(uyarilar[0][1], "Geçersiz Tarih")
+        # 2. yapıştırılan satır, ızgarada 2 numaralı satıra denk geliyor
+        self.assertIn("2", uyarilar[0][2])
+
+    def test_yapistirmada_birden_fazla_gecersiz_tarih_numaralari_listelenir(self):
+        """Birden çok satırda geçersiz tarih varsa, özet uyarı hepsinin
+        ızgara satır numarasını listelemeli (kullanıcının önerdiği biçim:
+        '1, 3, 7 ... numaralı kayıt(lar)da tarih bilgisi hatalı')."""
+        satirlar = []
+        for i in range(5):
+            tarih = "32.13.2026" if i in (0, 2, 4) else self.tarih
+            satirlar.append(f"{tarih}\tGider\tMarket\tk{i}\t{10 + i}")
+        blok = "\r\n".join(satirlar)
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        self.assertEqual(len(self.kayitlar()), 2, "yalnızca geçerli 2 satır kaydedilmeli")
+        uyarilar = [d for d in self.diyaloglar if d[0] == "warning"]
+        self.assertEqual(len(uyarilar), 1, "birden çok hatalı satır için de TEK pencere çıkmalı")
+        mesaj = uyarilar[0][2]
+        # 1., 3. ve 5. yapıştırılan satırlar ızgarada 1, 3, 5 numaralı satırlar
+        self.assertIn("1", mesaj)
+        self.assertIn("3", mesaj)
+        self.assertIn("5", mesaj)
+
+    def test_bos_yeni_satirda_tarih_eksikken_uyari_cikmaz(self):
+        """Yeni/boş bir satırda henüz tarih girilmemişken (kullanıcı hâlâ
+        yazıyor) uyarı penceresi çıkmamalı — bu olağan bir ara durumdur."""
+        r = self.bos_satir()
+        self.yaz(r, 2, "Gider")
+        self.yaz(r, 3, "Market")
+        self.yaz(r, 5, "50")
+        self.app._satiri_kaydet(r)
+        self.assertEqual(len([d for d in self.diyaloglar if d[0] == "warning"]), 0)
 
     def test_sag_tik_secili_olmayan_ogeye_menu_acmaz(self):
         """Sağ tık, henüz seçili olmayan kategoriye gelirse yalnızca seçer;
@@ -904,6 +1843,178 @@ class ArayuzTest(unittest.TestCase):
         self.app._grafik_kip_sec("gelir")
         self.assertEqual(self.app.grafik_kip, "gelir")
         self.app._grafik_kip_sec("trend")   # başlangıç kipine dön
+
+    def test_E1_uygulama_acikken_geri_yukleme_bayat_dbid_birakmaz(self):
+        """Küme E, öncelikli senaryo: uygulama AÇIKKEN 'Yedekten Geri Yükle'
+        çalıştırılırsa ızgaradaki bellekteki dbid'ler eski (geri yüklemeden
+        önceki) veritabanına ait kalabilir; geri yüklenen dosyada aynı id
+        BAŞKA bir kayda ya da HİÇ kayda işaret etmiyor olabilir. _geri_yukle
+        ızgarayı tamamen yeniden kurmalı (_arayuzu_yeniden_kur + yenile),
+        bayat bir dbid ile üzerine yazmamalı."""
+        import cuzdan as _c
+
+        # 1) Mevcut durumda tek kayıt: X (Gelir/Maaş/100)
+        self.satir_gir(self.bos_satir(), self.tarih, "Gelir", "Maaş", "", "100")
+        self.assertEqual(len(self.kayitlar()), 1)
+
+        # 2) BU haliyle (yalnızca X) bir "yedek" al — geri yüklenecek dosya bu
+        yedek_yolu = os.path.join(self.gecici, "eski_durum.db")
+        self.app._db_yedekle_dosyaya(yedek_yolu)
+
+        # 3) Canlı veritabanına İKİNCİ bir kayıt ekle: Y (Gider/Market/50).
+        #    Yedekte Y YOK — restore sonrası ekranda yalnızca X kalmalı.
+        self.satir_gir(self.bos_satir(1), self.tarih, "Gider", "Market", "", "50")
+        self.assertEqual(len(self.kayitlar()), 2)
+
+        # 4) Dosya diyaloğunu sahte yedeğe yönlendirip geri yüklemeyi çalıştır
+        eski_fd = _c.filedialog
+
+        class SahteAcDiyalogu:
+            @staticmethod
+            def askopenfilename(**kw):
+                return yedek_yolu
+
+        _c.filedialog = SahteAcDiyalogu
+        try:
+            self.app._geri_yukle()
+        finally:
+            _c.filedialog = eski_fd
+
+        # 5) Ekran ve DB birebir "yalnızca X" olmalı — Y'nin hayaleti kalmamalı
+        kayitlar = self.kayitlar()
+        self.assertEqual(len(kayitlar), 1, "geri yükleme sonrası yalnızca yedekteki kayıt olmalı")
+        self.assertEqual(kayitlar[0][2], "Maaş")
+
+        gorunur_satirlar = [r for r in self.app._veri_satir_sirasi
+                            if self.app.satir_dbid.get(r) is not None]
+        self.assertEqual(len(gorunur_satirlar), 1,
+                         "ızgarada da yalnızca 1 gerçek kayıt görünmeli (bayat satır kalmamalı)")
+        r = gorunur_satirlar[0]
+        self.assertEqual(self.app._hucre_metni_al(3, self.app.hucre[(r, 3)].cget("text")),
+                         "Maaş", "ızgara restore sonrası DB'deki güncel içeriği göstermeli")
+
+        # 6) Asıl risk: bu satırı DÜZENLEMEK doğru (yeni) dbid'e mi yazıyor?
+        #    Bayat bir dbid olsaydı ya var olmayan id'ye UPDATE (sessiz no-op /
+        #    hata) ya da başka bir kayda çarpma riski olurdu.
+        self.yaz(r, 5, "999")
+        self.app._satiri_kaydet(r)
+        kayitlar = self.kayitlar()
+        self.assertEqual(len(kayitlar), 1, "düzenleme yeni kayıt DUPLICATE etmemeli")
+        self.assertEqual(kayitlar[0][4], 999.0, "düzenleme doğru (yeni) dbid'e yazılmalı")
+
+
+@unittest.skipUnless(EKRAN_VAR, "Tk ekranı yok")
+class KurtarmaModuTest(unittest.TestCase):
+    """_kurtarma_modu_baslat, Cuzdan sınıfından tamamen bağımsız kendi
+    tk.Tk()'sini açıp mainloop'a girer (bkz. cuzdan.py). Gerçek mainloop bir
+    düğme tıklanana kadar bloke eder; testler bunun yerine, istenen düğmenin
+    komutunu doğrudan çağırıp hemen dönen sahte bir mainloop ile tetikler."""
+
+    def setUp(self):
+        self.gecici = tempfile.mkdtemp(prefix="cuzdan_kurtarma_test_")
+        self.eski_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = self.gecici  # yedek_klasoru() bunu okuyor
+        self._acik_pencereler = []
+
+    def tearDown(self):
+        for kok in self._acik_pencereler:
+            try:
+                kok.destroy()
+            except Exception:
+                pass
+        if self.eski_appdata is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = self.eski_appdata
+        shutil.rmtree(self.gecici, ignore_errors=True)
+
+    def _yedek_dosyasi_olustur(self, ad, gecerli=True):
+        import sqlite3
+        yedek_klasoru_yolu = os.path.join(self.gecici, "Cuzdan", "yedekler")
+        os.makedirs(yedek_klasoru_yolu, exist_ok=True)
+        yol = os.path.join(yedek_klasoru_yolu, ad)
+        if gecerli:
+            db = sqlite3.connect(yol)
+            db.execute("CREATE TABLE kayitlar (id INTEGER PRIMARY KEY, tarih TEXT)")
+            db.execute("INSERT INTO kayitlar (tarih) VALUES ('2026-01-01')")
+            db.commit()
+            db.close()
+        else:
+            with open(yol, "wb") as f:
+                f.write(b"bu gecerli bir sqlite dosyasi degil")
+        return yol
+
+    def _kurtarma_modunu_calistir(self, veri_yol, buton_metni):
+        """Kurtarma penceresini açar, istenen düğmeyi tıklar, (devam, kok) döner."""
+        import cuzdan as _c
+
+        def sahte_mainloop(kok_self):
+            self._acik_pencereler.append(kok_self)
+            hedef = None
+            for cerceve in kok_self.winfo_children():
+                for w in getattr(cerceve, "winfo_children", lambda: [])():
+                    if isinstance(w, _c.tk.Button) and w.cget("text") == buton_metni:
+                        hedef = w
+            if hedef is None:
+                raise AssertionError(f"'{buton_metni}' düğmesi bulunamadı")
+            hedef.invoke()
+
+        orijinal = _c.tk.Tk.mainloop
+        _c.tk.Tk.mainloop = sahte_mainloop
+        try:
+            devam = _c._kurtarma_modu_baslat(veri_yol, "test gerekçesi", None)
+        finally:
+            _c.tk.Tk.mainloop = orijinal
+        return devam
+
+    def test_E2_gecerli_yedek_secilince_geri_yuklenir_ve_quick_check_gecer(self):
+        """E2/E4: Kurtarma Modu'nda geçerli bir yedek seçip 'Seçili Yedeği
+        Geri Yükle'ye basınca dosya hedefe kopyalanmalı (devam=True). Bu,
+        aynı zamanda 'geri yüklenen yedek quick_check'ten geçiyor' koşulunu
+        da kanıtlıyor: geri_yukle() kopyalamadan ÖNCE seçili dosyada
+        PRAGMA quick_check çalıştırıyor (bkz. cuzdan.py:_kurtarma_modu_baslat)."""
+        import sqlite3
+        self._yedek_dosyasi_olustur("cuzdan_20260101_120000.db")
+        veri_yol = os.path.join(self.gecici, "cuzdan.db")
+
+        devam = self._kurtarma_modunu_calistir(veri_yol, "Seçili Yedeği Geri Yükle")
+
+        self.assertTrue(devam, "geçerli bir yedek seçilince devam=True dönmeli")
+        self.assertTrue(os.path.exists(veri_yol), "seçili yedek hedefe kopyalanmalı")
+        kopya = sqlite3.connect(veri_yol)
+        try:
+            n = kopya.execute("SELECT COUNT(*) FROM kayitlar").fetchone()[0]
+        finally:
+            kopya.close()
+        self.assertEqual(n, 1)
+
+    def test_E4_bozuk_yedek_secilince_reddedilir(self):
+        """E4: Geri yüklenmek istenen yedeğin KENDİSİ de bozuksa (quick_check
+        başarısız), kopyalanmamalı — kullanıcı bozuk bir yedekle bozuk bir
+        yedeği değiştirmiş olmamalı."""
+        self._yedek_dosyasi_olustur("cuzdan_20260101_120000.db", gecerli=False)
+        veri_yol = os.path.join(self.gecici, "cuzdan.db")
+
+        devam = self._kurtarma_modunu_calistir(veri_yol, "Seçili Yedeği Geri Yükle")
+
+        self.assertFalse(devam, "bozuk yedek seçilince devam=True DÖNMEMELİ")
+        self.assertFalse(os.path.exists(veri_yol), "bozuk yedek hedefe kopyalanmamalı")
+
+    def test_hic_yedek_yokken_bos_baslama_secilebilir(self):
+        """Hiç yedek yoksa liste devre dışı kalır ama 'Boş Veritabanıyla
+        Başla' yine de devam=True döndürüp uygulamanın açılmasına izin
+        vermeli — kullanıcı sonsuza dek kilitli kalmamalı."""
+        import cuzdan as _c
+        veri_yol = os.path.join(self.gecici, "cuzdan.db")
+        eski_askyesno = _c.messagebox.askyesno
+        _c.messagebox.askyesno = staticmethod(lambda *a, **kw: True)
+        try:
+            devam = self._kurtarma_modunu_calistir(veri_yol, "Boş Veritabanıyla Başla")
+        finally:
+            _c.messagebox.askyesno = eski_askyesno
+
+        self.assertTrue(devam)
+        self.assertFalse(os.path.exists(veri_yol), "boş başlangıçta bir dosya kopyalanmamalı")
 
 
 if __name__ == "__main__":

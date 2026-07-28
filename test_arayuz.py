@@ -1060,28 +1060,49 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual(self.kayitlar()[0][4], 500.0,
                          "Tür'le tutarsız işaret reddedilip eski değer korunmalı")
 
-    def test_DIAG2_mevcut_kayitlar_varken_arada_ay_disi_veri_bozulmuyor(self):
-        """TEŞHİS 2: Önceden GERÇEK kayıtlar varken (blank olmayan satırlar),
-        yapıştırma bloğunun ORTASINDA ay-dışı bir satır olursa ve bu satır
-        yenile()'yi tetiklerse, döngünün SONRAKİ satırları (baslangic+dr ile
-        hesaplanan, artık YENİDEN KURULMUŞ _veri_satir_sirasi üzerinde stale
-        bir indeks) var olan bir kaydın üzerine mi yazıyor, yoksa doğru boş
-        satıra mı gidiyor? Veri bütünlüğünü (kayıp/üzerine yazma/kopya var
-        mı) doğrudan kontrol ediyoruz."""
-        # Önce 2 gerçek kayıt (mevcut ay içinde) oluştur
+    def test_yapistirmada_ay_disi_satir_diger_satirlari_bozmuyor(self):
+        """Bir yapıştırma bloğunda ARA bir satırın tarihi geçerli ay/yıl
+        filtresinin dışına düşerse, o satır DB'ye kaydedilir ama ızgaradan
+        kalkar ('Kayıt Kaydedildi ... listeden kaldırıldı'). Eskiden
+        _satiri_kaydet bunun için döngü İÇİNDE yenile() çağırıyordu — bu tüm
+        ızgarayı yıkıp _veri_satir_sirasi'ni sıfırdan kuruyordu, ama
+        _hucre_yapistir döngüsü 'baslangic+dr' ile hâlâ ESKİ pozisyonlara
+        göre hesap yapıyordu. Artık döngü içinde yenile() çağrılmıyor —
+        sonraki satırlar doğru hedefe gitmeli."""
+        farkli_ay = f"05.01.{self.bugun.year}" if self.bugun.month != 1 else f"05.02.{self.bugun.year}"
+        blok = "\r\n".join([
+            f"{farkli_ay}\tGider\tMarket\tay_disi\t25",       # 1. satır: ay dışı
+            f"{self.tarih}\tGider\tKira\tay_ici_1\t100",       # 2. satır: mevcut ayda
+            f"{self.tarih}\tGelir\tMaaş\tay_ici_2\t200",       # 3. satır: mevcut ayda
+        ])
+        self.app.clipboard_clear()
+        self.app.clipboard_append(blok)
+        self.app.update()
+        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
+        self.app._hucre_yapistir()
+
+        k = self.kayitlar()
+        self.assertEqual(len(k), 3, k)
+        aciklamalar = {r[3] for r in k}
+        self.assertEqual(aciklamalar, {"ay_disi", "ay_ici_1", "ay_ici_2"})
+
+    def test_yapistirmada_mevcut_kayitlar_varken_ay_disi_veri_bozulmuyor(self):
+        """Önceden GERÇEK kayıtlar varken (blank olmayan satırlar), yapıştırma
+        bloğunun ORTASINDA ay-dışı bir satır olsa bile, sonraki satırlar
+        doğru boş satırlara gitmeli — hiçbir kayıt kaybolmamalı, üzerine
+        yazılmamalı, karışmamalı."""
         self.satir_gir(self.bos_satir(0), self.tarih, "Gider", "Market", "ONCEDEN_1", "11")
         self.satir_gir(self.bos_satir(1), self.tarih, "Gider", "Market", "ONCEDEN_2", "22")
         self.assertEqual(len(self.kayitlar()), 2)
 
         farkli_ay = f"05.01.{self.bugun.year}" if self.bugun.month != 1 else f"05.02.{self.bugun.year}"
-        # Aktif hücreyi ilk BOŞ satıra taşı (2 gerçek kayıttan sonrası)
         bos_r = self.app._veri_satir_sirasi[2]
         self.app._aktif_hucre_ayarla(bos_r, 1)
 
         blok = "\r\n".join([
             f"{self.tarih}\tGider\tMarket\tYENI_1\t100",
             f"{self.tarih}\tGider\tMarket\tYENI_2\t200",
-            f"{farkli_ay}\tGider\tMarket\tYENI_3_AYDISI\t300",  # ortada, rebuild tetikler
+            f"{farkli_ay}\tGider\tMarket\tYENI_3_AYDISI\t300",  # ortada
             f"{self.tarih}\tGider\tMarket\tYENI_4\t400",
             f"{self.tarih}\tGider\tMarket\tYENI_5\t500",
         ])
@@ -1093,11 +1114,6 @@ class ArayuzTest(unittest.TestCase):
         # Ay-dışı kayıt DB'de var ama görünmüyor; tüm DB'yi sorgula
         tum = self.app.db.execute(
             "SELECT aciklama, tutar FROM kayitlar ORDER BY id").fetchall()
-        with open("_diag2_sonuc.txt", "w", encoding="utf-8") as f:
-            f.write(f"toplam_kayit={len(tum)}\n")
-            for row in tum:
-                f.write(repr(row) + "\n")
-
         beklenen = {"ONCEDEN_1": 11.0, "ONCEDEN_2": 22.0, "YENI_1": 100.0,
                    "YENI_2": 200.0, "YENI_3_AYDISI": 300.0, "YENI_4": 400.0,
                    "YENI_5": 500.0}
@@ -1106,12 +1122,13 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual(gercek, beklenen,
                          "hiçbir kayıt kaybolmamalı/üzerine yazılmamalı/karışmamalı")
 
-    def test_DIAG3_var_olan_satirlarin_ustune_yapistirmada_arada_ay_disi(self):
-        """TEŞHİS 3: Yapıştırma VAR OLAN (blank olmayan) satırların üzerine
-        başlarsa (baslangic < mevcut eşleşen kayıt sayısı) ve blokta ortada
-        ay-dışı bir satır varsa — DIAG2'deki 'baslangic >= eşleşen sayısı'
-        güvenlik koşulu artık sağlanmıyor. Bu durumda gerçek bir üzerine
-        yazma/kayıp riski var mı, doğrudan kontrol ediyoruz."""
+    def test_var_olan_satirlarin_ustune_yapistirmada_ay_disi_veri_kaybetmiyor(self):
+        """KRİTİK: Yapıştırma VAR OLAN (blank olmayan) satırların üzerine
+        başlarsa ve blokta ortada ay-dışı bir satır varsa, önceki testteki
+        'yapıştırma blank alana başlar' güvenli varsayımı artık geçerli
+        değil. Bu, gerçekten bulunan bir veri bozulması hatasıydı: sonraki
+        satır kendi hedefinin yerine BOŞ bir satıra yazılıyor, asıl hedef
+        (var olan kayıt) öksüz kalıp DB'de fazladan bir kayıt oluşuyordu."""
         for i in range(4):
             self.satir_gir(self.bos_satir(i), self.tarih, "Gider", "Market",
                            f"ONCEDEN_{i}", str(10 + i))
@@ -1133,50 +1150,17 @@ class ArayuzTest(unittest.TestCase):
         self.app.update()
         self.app._hucre_yapistir()
 
+        # 4 var olan satır ÜZERİNE yapıştırıldığından (yeni satır eklenmez,
+        # UPDATE olur), toplam kayıt SAYISI hâlâ 4 olmalı; İÇERİK ONCEDEN_*
+        # yerine USTUNE_* olmalı ve hiçbiri kaybolmamalı/karışmamalı.
         tum = self.app.db.execute(
             "SELECT aciklama, tutar FROM kayitlar ORDER BY id").fetchall()
-        with open("_diag3_sonuc.txt", "w", encoding="utf-8") as f:
-            f.write(f"toplam_kayit={len(tum)}\n")
-            for row in tum:
-                f.write(repr(row) + "\n")
-        # 4 var olan satır ÜZERİNE yapıştırıldığından (yeni satır eklenmez,
-        # UPDATE olur), toplam kayıt SAYISI hâlâ 4 olmalı; ama İÇERİK
-        # ONCEDEN_* yerine USTUNE_* olmalı ve hiçbiri kaybolmamalı/karışmamalı.
         gercek = {ac: tt for ac, tt in tum}
         self.assertEqual(len(tum), 4, f"4 kayıt olmalı, {len(tum)} var")
         beklenen = {"USTUNE_0": 100.0, "USTUNE_1": 200.0,
                    "USTUNE_2_AYDISI": 300.0, "USTUNE_3": 400.0}
         self.assertEqual(gercek, beklenen,
                          "üzerine yapıştırmada da hiçbir satır kaybolmamalı/karışmamalı")
-
-    def test_DIAG_yapistirmada_arada_ay_disi_satir_yenile_tetikler(self):
-        """TEŞHİS: bir yapıştırma bloğunda ARA bir satırın tarihi geçerli ay/yıl
-        filtresinin dışına düşerse, _satiri_kaydet o satır için self.yenile()
-        çağırır (bkz. 'Kayıt Kaydedildi ... listeden kaldırıldı'). Bu, TÜM
-        ızgarayı yıkıp yeniden kurar ve _veri_satir_sirasi'ni sıfırdan
-        oluşturur. _hucre_yapistir döngüsü ise 'baslangic' (döngü başında BİR
-        KEZ hesaplanan indeks) ile hâlâ ESKİ listeye göre pozisyon hesaplıyor
-        — sonraki satırlar için YANLIŞ 'r' token'larına yazma riski var mı?"""
-        farkli_ay = f"05.01.{self.bugun.year}" if self.bugun.month != 1 else f"05.02.{self.bugun.year}"
-        blok = "\r\n".join([
-            f"{farkli_ay}\tGider\tMarket\tay_disi\t25",       # 1. satır: ay dışı -> yenile() tetikler
-            f"{self.tarih}\tGider\tKira\tay_ici_1\t100",       # 2. satır: mevcut ayda
-            f"{self.tarih}\tGelir\tMaaş\tay_ici_2\t200",       # 3. satır: mevcut ayda
-        ])
-        self.app.clipboard_clear()
-        self.app.clipboard_append(blok)
-        self.app.update()
-        self.app._aktif_hucre_ayarla(self.bos_satir(0), 1)
-        self.app._hucre_yapistir()
-
-        k = self.kayitlar()
-        with open("_diag_sonuc.txt", "w", encoding="utf-8") as f:
-            f.write(f"kayit_sayisi={len(k)}\n")
-            for row in k:
-                f.write(repr(row) + "\n")
-        self.assertEqual(len(k), 3, k)
-        aciklamalar = {r[3] for r in k}
-        self.assertEqual(aciklamalar, {"ay_disi", "ay_ici_1", "ay_ici_2"})
 
     def test_cok_satirli_yapistirma(self):
         """Excel'den kopyalanmış 3×5 blok aktif hücreden başlayıp yerleşmeli,

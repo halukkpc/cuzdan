@@ -2160,7 +2160,8 @@ class Cuzdan(tk.Tk):
         ilk birkaç tıklama hücreye ulaşmıyor, yalnızca pencereyi öne
         getiriyor ('kilitlenmiş gibi' hissettiriyor). TakvimPopup'ta zaten
         aynı desen (lift + focus_set) kullanılıyordu, burada da uyguluyoruz."""
-        (messagebox.showerror if tur == "error" else messagebox.showwarning)(baslik, mesaj)
+        gosterici = {"error": messagebox.showerror, "info": messagebox.showinfo}
+        gosterici.get(tur, messagebox.showwarning)(baslik, mesaj)
         self.lift()
         self.focus_force()
         if self.izg_canvas.winfo_exists():
@@ -2480,6 +2481,16 @@ class Cuzdan(tk.Tk):
                     if self._secim_kipi == "sutun" else [(r, c)])
         self._geri_al_grup_basla()
         hata_olustu = False
+        # _satiri_kaydet artık toplu işlem sırasında (bkz. _toplu_yazim) bir
+        # satır filtre dışına düşse bile döngü İÇİNDE yenile() ÇAĞIRMIYOR —
+        # pozisyon tabanlı indeksleri bozmamak için (bkz. _hucre_yapistir'deki
+        # aynı düzeltme, kanıtlanmış bir veri bozulması hatasıydı). Bunun
+        # yerine kaç satırın filtre dışına düştüğünü sayıp döngü bitince
+        # BURADA tazeliyoruz — koşulsuz yenile() çağırmak, tek hücre
+        # temizlemede henüz kaydedilmemiş (geçersiz) bir satırın EKRANDA
+        # temiz görünmesi gereken durumunu DB'deki eski haliyle geri
+        # getirip bozardı (kanıtlandı, regresyon testiyle yakalandı).
+        self._toplu_gorunmez_sayisi = 0
         try:
             with self._toplu_islem():
                 temizlendi = False
@@ -2510,6 +2521,14 @@ class Cuzdan(tk.Tk):
         finally:
             if not hata_olustu:
                 self._geri_al_grup_bitir()
+        gorunmez_sayisi = getattr(self, "_toplu_gorunmez_sayisi", 0)
+        if hasattr(self, "_toplu_gorunmez_sayisi"):
+            del self._toplu_gorunmez_sayisi
+        # Yalnızca GERÇEKTEN bir satır filtre dışına düştüyse tazele — aksi
+        # halde bu, henüz kaydedilmemiş (geçersiz) bir hücre temizliğinin
+        # ekrandaki halini DB'deki eski değerle geri getirip bozardı.
+        if not hata_olustu and gorunmez_sayisi:
+            self.yenile()
 
     def _secili_satirlari_sil(self, satirlar, baslik, onay_metni):
         """Verilen satır token listesindeki kayıtları TEK bir toplu işlemde
@@ -2649,6 +2668,11 @@ class Cuzdan(tk.Tk):
         # gösterilir (bkz. _satiri_kaydet) — her satır için ayrı modal pencere
         # arayüzü kilitlerdi.
         self._toplu_tarih_uyarilari = []
+        # Aynı nedenle: geçerli ay/filtre dışına düşüp listeden kalkan satır
+        # sayısını sayar; _satiri_kaydet döngü İÇİNDE yenile() çağırmaz
+        # (pozisyon tabanlı indeksleri bozardı — kanıtlandı), bunun yerine
+        # döngü bitince BURADA tek seferlik yenile() + özet yapılır.
+        self._toplu_gorunmez_sayisi = 0
         try:
             with self._toplu_islem():
                 for dr, satir in enumerate(blok):
@@ -2699,16 +2723,31 @@ class Cuzdan(tk.Tk):
             if not hata_olustu:
                 self._geri_al_grup_bitir()
         tarih_uyarilari, self._toplu_tarih_uyarilari = self._toplu_tarih_uyarilari, None
-        if not hata_olustu and tarih_uyarilari:
-            metinler = [str(n) for n in tarih_uyarilari]
-            numaralar = (metinler[0] if len(metinler) == 1 else
-                        ", ".join(metinler[:-1]) + " ve " + metinler[-1])
-            if len(metinler) == 1:
-                mesaj = f"{numaralar} numaralı kayıtta tarih bilgisi hatalı; bu satır kaydedilmedi."
-            else:
-                mesaj = (f"{numaralar} numaralı kayıtlarda tarih bilgisi hatalı; "
-                        "bu satırlar kaydedilmedi.")
-            self._grid_uyarisi("Geçersiz Tarih", mesaj)
+        gorunmez_sayisi = getattr(self, "_toplu_gorunmez_sayisi", 0)
+        if hasattr(self, "_toplu_gorunmez_sayisi"):
+            del self._toplu_gorunmez_sayisi
+        if not hata_olustu:
+            # _satiri_kaydet döngü içinde yenile() çağırmadı (pozisyon
+            # indekslerini bozmamak için) — en az bir satır listeden kalktıysa
+            # ekranı burada, döngü tamamen bittikten sonra TEK seferde
+            # tazeliyoruz.
+            if gorunmez_sayisi:
+                self.yenile()
+            if tarih_uyarilari:
+                metinler = [str(n) for n in tarih_uyarilari]
+                numaralar = (metinler[0] if len(metinler) == 1 else
+                            ", ".join(metinler[:-1]) + " ve " + metinler[-1])
+                if len(metinler) == 1:
+                    mesaj = f"{numaralar} numaralı kayıtta tarih bilgisi hatalı; bu satır kaydedilmedi."
+                else:
+                    mesaj = (f"{numaralar} numaralı kayıtlarda tarih bilgisi hatalı; "
+                            "bu satırlar kaydedilmedi.")
+                self._grid_uyarisi("Geçersiz Tarih", mesaj)
+            if gorunmez_sayisi:
+                mesaj = (f"{gorunmez_sayisi} kayıt geçerli ay/filtre dışına "
+                        "kaydedildiği için listeden kalktı." if gorunmez_sayisi > 1 else
+                        "1 kayıt geçerli ay/filtre dışına kaydedildiği için listeden kalktı.")
+                self._grid_uyarisi("Kayıt Kaydedildi", mesaj, tur="info")
         return "break"
 
     def _yapistir_hucre_degeri(self, r, c, ham):
@@ -3222,6 +3261,21 @@ class Cuzdan(tk.Tk):
         gorunur = self.db.execute(f"SELECT 1 FROM ({sql_f}) WHERE id = ?",
                                   p_f + [self.satir_dbid[r]]).fetchone()
         if not gorunur:
+            if self._toplu_yazim:
+                # Toplu işlem (paste/sütun temizleme) İÇİNDEYİZ: satır DB'ye
+                # zaten doğru kaydedildi, ama burada HEMEN yenile() çağırmak
+                # _veri_satir_sirasi'ni sıfırdan kurar ve döngünün geri kalanı
+                # hâlâ POZİSYON tabanlı stale bir indeks (baslangic+dr)
+                # kullanıyor — sonraki satırlar YANLIŞ hücrelere yazılabiliyordu.
+                # Kanıtlandı: var olan bir kaydın üzerine yapıştırırken arada
+                # ay-dışı bir satır olunca, sonraki satır kendi hedefinin
+                # yerine BOŞ bir satıra yazılıyor, asıl hedef öksüz kalıp DB'de
+                # fazladan bir kayıt oluşuyordu. Batch bitince ÇAĞIRAN tek bir
+                # yenile() yapacak; burada yalnızca sayıyoruz.
+                sayac = getattr(self, "_toplu_gorunmez_sayisi", None)
+                if sayac is not None:
+                    self._toplu_gorunmez_sayisi = sayac + 1
+                return
             messagebox.showinfo(
                 "Kayıt Kaydedildi",
                 f"Kayıt {tarih.strftime('%d.%m.%Y')} tarihiyle kaydedildi.\n"

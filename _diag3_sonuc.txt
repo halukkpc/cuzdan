@@ -1,6 +1,0 @@
-toplam_kayit=5
-('USTUNE_0', 100.0)
-('USTUNE_1', 200.0)
-('USTUNE_2_AYDISI', 300.0)
-('ONCEDEN_3', 13.0)
-('USTUNE_3', 400.0)

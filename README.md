@@ -4,6 +4,8 @@ Windows için basit, tek dosyalık gelir/gider takip programı. Python + tkinter
 ile yazılmıştır, verisini SQLite'ta tutar ve kurulum gerektirmeden çalışan tek
 bir `.exe` olarak dağıtılır.
 
+<!-- commit testi: bu satır zararsızdır, silinebilir -->
+
 Kayıt girişi Excel'e benzer: ok tuşlarıyla gezinir, hücreye yazmaya başlayınca
 düzenleme açılır, Enter alt satıra geçer, Ctrl+Z son 500 adımı geri alır,
 Ctrl+Y geri alınanı yineler, Ctrl+A tüm kayıtları seçer, satır numarasına

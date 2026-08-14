@@ -9,7 +9,8 @@
       "Bash(python -u cuzdan.py)",
       "Bash(tasklist)",
       "Bash(tasklist 2>/dev/null | grep -i python || echo clean *)",
-      "Bash(PYTHONIOENCODING=utf-8 python -u cuzdan.py)"
+      "Bash(PYTHONIOENCODING=utf-8 python -u cuzdan.py)",
+      "Bash(python -m py_compile cuzdan.py)"
     ]
   }
 }

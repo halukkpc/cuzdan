@@ -633,6 +633,10 @@ class Cuzdan(tk.Tk):
             except Exception:
                 pass
             self._arama_isi = None
+        try:
+            self._eksik_satirlari_uyar()
+        except Exception:
+            pass
         # Kapanışta da yedek al: açılış yedeği yalnızca bir önceki oturumu
         # yansıtıyordu; program gün boyu açık kalıp çökerse ya da veritabanı
         # bozulursa gün içindeki değişiklikler yedeksiz kalıyordu.
@@ -1198,6 +1202,9 @@ class Cuzdan(tk.Tk):
         self._satir_araligi_capa = None      # Shift+Click aralığının başlangıcı
         self._secili_araligi_satirlari = []  # kip="satir_araligi" iken seçili satırlar
         self._sonraki_r = 2
+        # "varsayilan" | "tutar_azalan" | "tutar_artan" — Tutar başlığına çift
+        # tıklamak değiştirir, Sıra başlığına tıklamak varsayılana döndürür.
+        self._siralama = "varsayilan"
 
         # Izgara klavye odağını alabilsin; tuşlar SADECE bu canvas'a bağlanır ki
         # üstteki arama kutusu ve filtre combobox'ları etkilenmesin
@@ -1844,19 +1851,20 @@ class Cuzdan(tk.Tk):
     def _ay_gorunur_hesapla(self, yil):
         """Seçili yıl için gösterilecek ay numaralarını (1-12) hesaplar:
         geçmiş bir yılda 12 ay da 'gerçekleşmiş' sayılır; içinde
-        bulunduğumuz yılda yalnızca bugüne kadarki aylar; gelecekteki bir
-        yılda (kullanıcı '+' ile eklediyse) hiçbiri varsayılan değildir.
-        Bunlara veri bulunan aylar ve '+' ile elle açılan aylar eklenir —
-        kayıt/ekstra her zaman öncelikli, kısıtlama yalnızca "henüz
-        gelmemiş, boş" ayları gizlemek içindir."""
+        bulunduğumuz yılda yalnızca bugünün ayından yıl sonuna kadar olanlar
+        (kullanıcı uygulamayı hangi ayda kurduysa oradan itibaren, geçmiş
+        ayları önden boş boş göstermeden); gelecekteki bir yılda (kullanıcı
+        '+' ile eklediyse) hiçbiri varsayılan değildir. Bunlara veri bulunan
+        aylar ve '+' ile elle açılan aylar eklenir — kayıt/ekstra her zaman
+        öncelikli, kısıtlama yalnızca "henüz kullanılmamış, boş" ayları
+        gizlemek içindir."""
         bugun = date.today()
         if yil < bugun.year:
-            varsayilan_max = 12
+            varsayilan = set(range(1, 13))
         elif yil == bugun.year:
-            varsayilan_max = bugun.month
+            varsayilan = set(range(bugun.month, 13))
         else:
-            varsayilan_max = 0
-        varsayilan = set(range(1, varsayilan_max + 1))
+            varsayilan = set()
         veri_aylari = {int(r[0]) for r in self.db.execute(
             "SELECT DISTINCT substr(tarih, 6, 2) FROM kayitlar "
             "WHERE substr(tarih, 1, 4) = ?", (str(yil),))}
@@ -2167,35 +2175,36 @@ class Cuzdan(tk.Tk):
         if self.izg_canvas.winfo_exists():
             self.izg_canvas.focus_set()
 
-    def _eksik_satir_uyar(self, r):
-        """Kullanıcı yarım bıraktığı bir satırdan başka satıra geçerken
-        uyarır. Satır SİLİNMEZ ya da kilitlenmez — README'deki 'geçersiz
-        satır kaydedilmez ama kaybolmaz' ilkesiyle tutarlı, yalnızca daha
-        görünür bir hatırlatma (durum çubuğundaki soluk '!' kolayca
-        kaçırılıyordu)."""
-        w = self.hucre.get((r, 1))
-        if not w or not w.winfo_exists():
-            return  # satır artık ekranda değil (ör. yenile() ile silindi)
+    def _eksik_satirlari_uyar(self):
+        """Pencere kapanırken yarım bırakılmış (bazı alanları dolu, bazıları
+        boş) satırlar varsa tek bir özet pencereyle uyarır. Böyle satırlar
+        veritabanına hiç yazılmadığından kapanışla birlikte kaybolur —
+        kullanıcı satır satır dolaşırken değil, ancak asıl çıkışta uyarılır;
+        aksi halde ör. önce tüm satırların yalnızca tarihini girmek isteyen
+        kullanıcı her satır değiştirişinde gereksiz bir uyarı görürdü."""
         etiketler = ("Tarih", "Tür", "Kategori", "Açıklama", "Tutar")
-        eksikler = [ad for ad, deger in zip(etiketler, self._satir_degerleri(r))
-                   if not deger]
-        if not eksikler:
+        satirlar = []
+        for r in self._veri_satir_sirasi:
+            if not self._satir_eksik_mi(r):
+                continue
+            eksikler = [ad for ad, deger in zip(etiketler, self._satir_degerleri(r))
+                       if not deger]
+            no = self._satir_no.get(r)
+            if no is not None and eksikler:
+                satirlar.append(f"Satır {no}: {', '.join(eksikler)}")
+        if not satirlar:
             return
         self._grid_uyarisi(
             "Eksik Alan",
-            "Satırda şu alanlar boş bırakıldığı için kayıt tamamlanmadı:\n"
-            + ", ".join(eksikler) +
-            "\n\nDoldurmaya devam edebilir ya da satır numarasına tıklayıp "
-            "Delete ile satırı silebilirsiniz.")
+            "Şu satırlar yarım bırakıldığı için kaydedilmeyecek:\n\n"
+            + "\n".join(satirlar) +
+            "\n\nYine de çıkabilir ya da geri dönüp tamamlayabilirsiniz.")
 
     def _aktif_hucre_ayarla(self, r, c, kip="hucre", gorunur=True):
         """Aktif hücreyi taşır: mavi çerçeve, satır numarası ve sütun başlığı
         vurgusu, satır/sütun kipinde ilgili bandın tonlanması."""
         if r not in self.satir_dbid or not (1 <= c <= len(IZGARA_KOLONLAR)):
             return
-        eski = self._aktif_hucre
-        if eski is not None and eski[0] != r and self._satir_eksik_mi(eski[0]):
-            self._eksik_satir_uyar(eski[0])
         self._vurgu_temizle()
         self._aktif_hucre = (r, c)
         self._secim_kipi = kip
@@ -2424,6 +2433,33 @@ class Cuzdan(tk.Tk):
         if self._resize_kolon is None and self._veri_satir_sirasi:
             self._editoru_bitir()
             self._aktif_hucre_ayarla(self._veri_satir_sirasi[0], c, kip="sutun")
+
+    def _baslik_cift_tikla(self, event, c):
+        """Başlık çift tıklama: kenardaysa sütun genişliğini otomatik
+        ayarlar (eski davranış); Tutar başlığındaysa tutara göre sıralar."""
+        if self._kolon_kenar_mi(event.widget, event):
+            self._kolon_otomatik_genislet(event, c)
+        elif IZGARA_KOLONLAR[c - 1][0] == "tutar":
+            self._tutar_sirasini_degistir()
+
+    def _tutar_sirasini_degistir(self):
+        """Tutar başlığına her çift tıklama azalan/artan sıralama arasında
+        geçiş yapar: ilk tıklamada en yüksekten en düşüğe, sonrakinde
+        tersi. Varsayılan (tarih) sıraya dönmek için Sıra başlığına
+        tıklanır — bkz. _sira_basligina_tikla."""
+        self._siralama = ("tutar_artan" if self._siralama == "tutar_azalan"
+                          else "tutar_azalan")
+        self._editoru_bitir()
+        self.listele()
+
+    def _sira_basligina_tikla(self):
+        """Sıra başlığına tıklamak, Tutar'a göre sıralamayı bırakıp
+        varsayılan (tarih) sıraya döner."""
+        if self._siralama == "varsayilan":
+            return
+        self._siralama = "varsayilan"
+        self._editoru_bitir()
+        self.listele()
 
     def _kolon_otomatik_genislet(self, event, c):
         """Başlık kenarına çift tıklama: sütunu en uzun içeriğe göre genişletir."""
@@ -3452,7 +3488,12 @@ class Cuzdan(tk.Tk):
             sql += " AND kategori = ?"
             p.append(self.f_kategori.get())
         sql, p = self._arama_kosulu_ekle(sql, p, ara)
-        sql += " ORDER BY tarih DESC, id DESC"
+        if self._siralama == "tutar_azalan":
+            sql += " ORDER BY tutar DESC, id DESC"
+        elif self._siralama == "tutar_artan":
+            sql += " ORDER BY tutar ASC, id ASC"
+        else:
+            sql += " ORDER BY tarih ASC, id ASC"
         return sql, p
 
     @staticmethod
@@ -3517,7 +3558,9 @@ class Cuzdan(tk.Tk):
 
         # Alan başlıkları satırı (numarasız, sabit) — sütun genişliği bu başlık
         # hücrelerinin sağ kenarından sürüklenerek Excel'deki gibi ayarlanır
-        self._hucre(0, 0, "", SURF2, MUTED)
+        sira_w = self._hucre(0, 0, "Sıra", SURF2, MUTED)
+        sira_w.config(cursor="hand2")
+        sira_w.bind("<Button-1>", lambda e: self._sira_basligina_tikla())
         for c, (_, bas, _, _) in enumerate(IZGARA_KOLONLAR, start=1):
             w = self._hucre(0, c, bas, SURF2, FG)
             w.config(cursor="")
@@ -3526,7 +3569,7 @@ class Cuzdan(tk.Tk):
             w.bind("<Button-1>", lambda e, cc=c: self._baslik_tikla(e, cc))
             w.bind("<B1-Motion>", lambda e, cc=c: self._kolon_resize_suruklet(e, cc))
             w.bind("<ButtonRelease-1>", lambda e, cc=c: self._kolon_resize_birak(e, cc))
-            w.bind("<Double-Button-1>", lambda e, cc=c: self._kolon_otomatik_genislet(e, cc))
+            w.bind("<Double-Button-1>", lambda e, cc=c: self._baslik_cift_tikla(e, cc))
 
         sql, p = self._filtreli_sorgu()
         gelir = gider = 0.0

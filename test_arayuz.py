@@ -355,9 +355,13 @@ class ArayuzTest(unittest.TestCase):
         sıfırlanmamalı. Eskiden secili_ay tek bir global değişkendi; boş bir
         yıla uğramak onu 0'a düşürüyor ve bu sıfırlanma geri dönüşte de
         kalıcı oluyordu (hiçbir kural onu geri getirmiyordu)."""
-        temmuz = 7
-        self.app._ay_sec(temmuz)
-        self.assertEqual(self.app.secili_ay, temmuz)
+        # İçinde bulunulan yılda varsayılan görünür aylar bugünün ayından
+        # (dahil) Aralık'a kadardır (bkz. _ay_gorunur_hesapla) — bu yüzden
+        # her koşulda görünür kalacak bir ay seçiyoruz (Aralık, aralık her
+        # zaman bu aralığın içindedir).
+        aralik = 12
+        self.app._ay_sec(aralik)
+        self.assertEqual(self.app.secili_ay, aralik)
 
         # '+' ile boş bir gelecek yıl ekle (görünür ayı yok varsayılan olarak)
         self.app._arti_tiklandi()
@@ -365,9 +369,9 @@ class ArayuzTest(unittest.TestCase):
         self.assertEqual(self.app.ay_gorunur, [], "yeni boş yılda hiç ay görünür olmamalı")
         self.assertEqual(self.app.secili_ay, 0, "boş yılda ay seçimi 'Tüm Yıl'a düşer (beklenen)")
 
-        # Eski yıla geri dön: Temmuz hatırlanmalı
+        # Eski yıla geri dön: Aralık hatırlanmalı
         self.app._yil_sec(self.bugun.year)
-        self.assertEqual(self.app.secili_ay, temmuz,
+        self.assertEqual(self.app.secili_ay, aralik,
                          "eski yıla dönünce en son seçili ay geri gelmeli")
 
         # Yeni (boş) yıla tekrar gidince o yılın kendi durumu (Tüm Yıl) korunmalı
